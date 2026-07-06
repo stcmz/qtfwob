@@ -5,9 +5,9 @@
 //! its new orders rest for the next bar. Decisions therefore see data only
 //! through the current bar; fills land on the next.
 
-use crate::execution::{ExecutionModel, SimExecution};
+use crate::execution::{ExecutionModel, SimExecution, Working};
 use crate::metrics::{BacktestReport, EquityPoint, compute_metrics};
-use crate::model::{Bar, Order};
+use crate::model::Bar;
 use crate::portfolio::{Account, Portfolio};
 use crate::strategy::{Ctx, Strategy};
 
@@ -25,20 +25,20 @@ impl Backtest {
     /// Runs `strategy` over `bars` and returns the equity curve, trades, and metrics.
     pub fn run(&self, bars: &[Bar], strategy: &mut dyn Strategy) -> BacktestReport {
         let mut portfolio = Portfolio::new(self.capital);
-        let mut resting: Vec<Order> = Vec::new();
+        let mut resting: Vec<Working> = Vec::new();
         let mut equity: Vec<EquityPoint> = Vec::with_capacity(bars.len());
         let warmup = strategy.warmup();
 
         for (i, bar) in bars.iter().enumerate() {
-            // 1) Fill orders resting from the previous bar; carry unfilled ones forward.
+            // 1) Step orders resting from the previous bar; carry unfilled ones forward.
             let mut carry = Vec::new();
-            for order in resting.drain(..) {
-                match self.exec.fill(&order, bar) {
+            for mut working in resting.drain(..) {
+                match self.exec.step(&mut working, bar) {
                     Some(fill) => {
                         portfolio.apply(&fill);
                         strategy.on_fill(&fill);
                     }
-                    None => carry.push(order),
+                    None => carry.push(working),
                 }
             }
             resting = carry;
@@ -54,7 +54,7 @@ impl Backtest {
             // 3) After warm-up, the strategy decides; new orders rest for the next bar.
             if i + 1 >= warmup {
                 let ctx = Ctx::new(&bars[..=i], portfolio.position(), portfolio.cash());
-                resting.extend(strategy.on_bar(&ctx));
+                resting.extend(strategy.on_bar(&ctx).into_iter().map(Working::new));
             }
         }
 
