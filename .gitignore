@@ -1,5 +1,32 @@
-/target
-/data
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Generated backtest artifacts, market data, and logs
 *.fwob
+*.fwob2
 *.fwob.lock
+*.log
 *.png
+*.six
+*.sixel
+
+# Local configuration and credentials
+/*.local.toml
+.env
+.env.*
+!.env.example
+
+# Scratch and temporary output
+/_*/
+/data/
+/tmp/
+/temp/
+*.tmp
+*.bak
+
+# Editors and operating systems
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db

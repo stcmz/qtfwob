@@ -1,9 +1,19 @@
 # qtfwob
 
-An event-driven **backtesting / trading engine** built on the `fwob` toolchain. It reads market
-data and indicators from [`mdfwob-core`](https://crates.io/crates/mdfwob-core) and (will) persist run
-artifacts as FWOB files via [`fwob`](https://crates.io/crates/fwob). `mdfwob` stays market-data
-centric; `qtfwob` owns the trading pipeline.
+[![CI](https://github.com/stcmz/qtfwob/actions/workflows/ci.yml/badge.svg)](https://github.com/stcmz/qtfwob/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/qtfwob.svg)](https://crates.io/crates/qtfwob)
+
+An event-driven **backtesting / trading engine** built on the FWOB toolchain. It reads market data
+and indicators from [`mdfwob-core`](https://crates.io/crates/mdfwob-core) and persists run artifacts
+as FWOB files via [`fwob`](https://crates.io/crates/fwob). The split of concerns is deliberate:
+
+```
+fwob         generic binary persistence
+mdfwob       market-data download + analysis (indicators, resampling, plotting)
+qtfwob       the trading pipeline: strategies, orders, portfolio, backtests
+```
+
+`mdfwob` stays market-data centric; `qtfwob` owns everything trading-specific.
 
 ## Pipeline
 
@@ -15,30 +25,135 @@ driven by a deterministic event loop:
 feed → strategy → orders → execution → fills → portfolio → metrics → report
 ```
 
-Decisions see data only *through the current bar*; fills land on the *next* bar (no look-ahead).
+The loop is strictly non-anticipating: a strategy decides on a bar's **close** using only data
+through that bar, and its orders rest until the **next** bar. A market order therefore fills at the
+next bar's open — never with look-ahead.
 
-## Status
+## Orders
 
-First stage — a working walking skeleton:
+Both **long and short** are supported, with five order kinds matched conservatively against each
+bar's OHLC (OHLC alone can't reveal the intrabar path, so assumptions are pessimistic):
 
-- **Long & short** positions with signed PnL and closed-trade records.
-- **Market orders** filled at the next bar's open, with **commission** (per-share / per-trade /
-  percent) and **slippage** (bps / per-share).
-- Built-in `sma-cross` strategy; strategies are a small Rust trait consuming `mdfwob-core` indicators.
-- Metrics: total return, max drawdown, per-bar Sharpe, win rate.
-- CLI: `qtfwob backtest`.
+| Kind | Matching |
+| --- | --- |
+| `Market` | fills at the next bar's open |
+| `Limit` | fills at the limit or the better open; a gap through it fills at the open. No slippage — the price is a guarantee |
+| `Stop` | becomes a market order once price trades through the stop; a gap through fills at the worse open. Slippage applies |
+| `StopLimit` | arms a resting limit once the stop fires |
+| `TrailingStop` | trails the best price by an offset, ratchets each bar, and triggers like a stop (checked against the prior level, then ratcheted) |
 
-Next: limit / stop / stop-limit / trailing-stop matching over OHLC, FWOB trade/equity persistence,
-equity/drawdown charts, and parameter sweeps.
+**Commission** is `per-share`, `per-trade`, or `percent` of notional. **Slippage** is `bps` or
+`per-share`, and always worsens the fill (buys pay up, sells receive less). Slippage is charged on
+market-type fills, not on limit fills.
+
+## Writing a strategy
+
+A strategy is a Rust type implementing one trait. It reads features from the same indicator engine
+`mdfwob` uses (`Sma`, `Ema`, `Rsi`, …) and returns orders, which fill on the next bar.
+
+```rust
+use qtfwob::model::Order;
+use qtfwob::strategy::{Ctx, Strategy};
+
+pub struct SmaCross { pub fast: usize, pub slow: usize, pub qty: f64 }
+
+impl Strategy for SmaCross {
+    // Stay flat until the slow average is warm — no cold-start trades, no look-ahead.
+    fn warmup(&self) -> usize { self.slow }
+
+    fn on_bar(&mut self, ctx: &Ctx<'_>) -> Vec<Order> {
+        let (Some(fast), Some(slow)) = (ctx.sma(self.fast), ctx.sma(self.slow)) else {
+            return vec![];
+        };
+        // Cross detection compares this bar to the previous one — the future is never in scope.
+        let up = ctx.indicator_prev(mdfwob_core::analysis::Sma { period: self.fast })
+            <= ctx.indicator_prev(mdfwob_core::analysis::Sma { period: self.slow })
+            && fast > slow;
+
+        if up && ctx.position().is_flat() {
+            vec![Order::buy(self.qty)]
+        } else if fast < slow && ctx.position().is_long() {
+            vec![Order::sell(ctx.position().qty.abs())]
+        } else {
+            vec![]
+        }
+    }
+}
+```
+
+`Ctx` exposes `position()`, `cash()`, `equity()`, `bar()`, `time()`, `indicator(ind)` /
+`indicator_prev(ind)` (any `mdfwob_core` indicator), and the sugar `sma(n)` / `rsi(n)`. Orders are
+built with `Order::{buy, sell, market, limit, stop, stop_limit, trailing_stop}`.
 
 ## Usage
 
 ```text
 qtfwob backtest AAPL.fwob 1d sma-cross:20,50 --capital 100000 --commission per-share:0.005
+qtfwob backtest AAPL.fwob 5m sma-cross:10,30 --slippage bps:1 --output run/ --report run/equity.png
 ```
 
-Tokens are order-independent: an interval (`1d`, `5m`, … — required for a tick file, ignored for a
-bar file) and a strategy (`sma-cross:FAST,SLOW`).
+Positional tokens are order-independent: an interval (`1d`, `5m`, … — required for a tick file,
+ignored for a bar file) and a strategy (`sma-cross:FAST,SLOW`). A tick file is resampled to the
+interval; a bar file is used as-is.
+
+Options:
+
+```text
+--capital N            starting cash (default 100000)
+--commission SPEC      none | per-share:X | per-trade:X | percent:X
+--slippage SPEC        none | bps:X | per-share:X
+--output DIR           write <symbol>.trades.fwob and <symbol>.equity.fwob
+--report FILE.png      write an equity + drawdown chart over the price candles
+```
+
+### Parameter sweeps
+
+Wrap any parameter in a `{a,b,...}` set and pass `--sweep` to run the full cartesian grid, ranked by
+a metric — the same idea as a hyperparameter grid search:
+
+```text
+qtfwob backtest AAPL.fwob 1d sma-cross:{10,20,50},{100,200} --sweep --metric sharpe --top 10
+```
+
+`--metric` is `sharpe` (default), `return`, or `drawdown`. Ranking by Sharpe (risk-adjusted return)
+rather than raw return favors settings that make money smoothly instead of the most reckless ones.
+A broad plateau of good neighboring results is a better sign than a single lucky spike, which is
+usually overfit.
+
+## Artifacts
+
+`--output` writes two FWOB files with the same fixed-point convention as mdfwob, so they are
+inspectable with the `fwob` CLI and re-analyzable with `mdfwob`:
+
+```text
+run/AAPL.trades.fwob   exit_time, entry_time, side, qty, entry_price, exit_price, commission, pnl, return_pct
+run/AAPL.equity.fwob   time, equity, cash, position
+
+fwob cat run/AAPL.trades.fwob md      # the trade blotter, human-readable
+fwob inspect run/AAPL.equity.fwob     # schema + page layout
+```
+
+`--report` renders the equity curve and drawdown as stacked panels over the price candles (a PNG),
+reusing mdfwob's plotting.
+
+## Metrics
+
+Each run reports total return, max drawdown, per-bar Sharpe (mean ÷ stdev of bar returns), win rate,
+and trade count. Annualized Sharpe / Calmar and multi-symbol portfolios are on the roadmap.
+
+## Library
+
+The engine is a library first; the CLI is a thin shell. `Backtest::new(capital, exec).run(&bars,
+&mut strategy)` returns a `BacktestReport { equity, trades, metrics }`. See the modules `model`,
+`strategy`, `execution`, `portfolio`, `engine`, `metrics`, `feed`, `persist`, `report`, `sweep`.
+
+## Install
+
+```text
+cargo install qtfwob
+```
+
+For a reproducible build using the pinned `Cargo.lock`, add `--locked`.
 
 ## Build
 
@@ -47,6 +162,30 @@ Rust 1.88 or newer.
 ```text
 cargo build --release
 ```
+
+The repository ships a tracked pre-commit hook (`.githooks/pre-commit`) that runs `cargo fmt
+--check`, matching the CI formatting gate. Enable it once per clone with:
+
+```text
+git config core.hooksPath .githooks
+```
+
+## Roadmap
+
+Live broker / real-time portfolio (behind the `Account` / `ExecutionModel` traits), multi-symbol
+portfolios, borrow / financing costs, latency models, annualized risk metrics, walk-forward
+optimization, and scripting-based strategies.
+
+## Release
+
+From a clean `main` that matches `origin/main`:
+
+```powershell
+.\scripts\release.ps1 patch
+```
+
+The script bumps `Cargo.toml`/`Cargo.lock`, runs fmt/clippy/tests/build, then pushes the release
+commit and `vX.Y.Z` tag; CI publishes to crates.io and attaches binaries.
 
 ## License
 
