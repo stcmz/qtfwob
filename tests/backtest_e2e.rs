@@ -54,6 +54,8 @@ fn cli_backtest_runs_over_a_bar_file() {
     let path = write_bar_file(&dir);
     let exe = env!("CARGO_BIN_EXE_qtfwob");
 
+    let out_dir = dir.join("out");
+    let chart = dir.join("chart.png");
     let out = Command::new(exe)
         .args([
             "backtest",
@@ -63,6 +65,10 @@ fn cli_backtest_runs_over_a_bar_file() {
             "10000",
             "--commission",
             "per-share:0.01",
+            "--output",
+            out_dir.to_str().unwrap(),
+            "--report",
+            chart.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -75,6 +81,21 @@ fn cli_backtest_runs_over_a_bar_file() {
     assert!(stdout.contains("symbol            AAPL"), "{stdout}");
     assert!(stdout.contains("trades"), "{stdout}");
     assert!(stdout.contains("end equity"), "{stdout}");
+
+    // Persisted FWOB artifacts and the chart exist.
+    assert!(
+        out_dir.join("AAPL.trades.fwob").exists(),
+        "trades.fwob missing"
+    );
+    assert!(
+        out_dir.join("AAPL.equity.fwob").exists(),
+        "equity.fwob missing"
+    );
+    let png = fs::read(&chart).unwrap();
+    assert!(
+        png.len() > 8 && &png[0..4] == b"\x89PNG",
+        "chart is not a PNG"
+    );
 
     let _ = fs::remove_dir_all(dir);
 }

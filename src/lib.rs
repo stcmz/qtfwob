@@ -16,5 +16,7 @@ pub mod execution;
 pub mod feed;
 pub mod metrics;
 pub mod model;
+pub mod persist;
 pub mod portfolio;
+pub mod report;
 pub mod strategy;

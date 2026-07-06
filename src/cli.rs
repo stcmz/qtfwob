@@ -59,6 +59,12 @@ struct BacktestArgs {
     /// Slippage model: none | bps:X | per-share:X.
     #[arg(long, default_value = "none")]
     slippage: String,
+    /// Write `<symbol>.trades.fwob` and `<symbol>.equity.fwob` into this directory.
+    #[arg(long)]
+    output: Option<PathBuf>,
+    /// Write an equity/drawdown chart to this PNG file.
+    #[arg(long)]
+    report: Option<PathBuf>,
 }
 
 impl BacktestArgs {
@@ -94,6 +100,17 @@ impl BacktestArgs {
         println!("total return      {:.2}%", m.total_return * 100.0);
         println!("max drawdown      {:.2}%", m.max_drawdown * 100.0);
         println!("sharpe (per-bar)  {:.3}", m.sharpe);
+
+        if let Some(dir) = &self.output {
+            let (trades, equity) =
+                crate::persist::write_artifacts(dir, &symbol, &report.trades, &report.equity)?;
+            println!("wrote             {}", trades.display());
+            println!("wrote             {}", equity.display());
+        }
+        if let Some(path) = &self.report {
+            crate::report::write_chart(path, &symbol, &bars, &report)?;
+            println!("wrote             {}", path.display());
+        }
         Ok(())
     }
 }
