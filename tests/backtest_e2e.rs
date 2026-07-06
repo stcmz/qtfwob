@@ -99,3 +99,33 @@ fn cli_backtest_runs_over_a_bar_file() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn cli_sweep_ranks_a_parameter_grid() {
+    let dir = temp_dir("sweep");
+    let path = write_bar_file(&dir);
+    let exe = env!("CARGO_BIN_EXE_qtfwob");
+
+    let out = Command::new(exe)
+        .args([
+            "backtest",
+            path.to_str().unwrap(),
+            "sma-cross:{2,3},{3,4}", // 2x2 grid -> 4 runs
+            "--sweep",
+            "--metric",
+            "sharpe",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sweep failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("runs 4"), "{stdout}");
+    assert!(stdout.contains("ranked by sharpe"), "{stdout}");
+    assert!(stdout.contains("sma-cross:"), "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}

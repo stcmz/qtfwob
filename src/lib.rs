@@ -20,3 +20,4 @@ pub mod persist;
 pub mod portfolio;
 pub mod report;
 pub mod strategy;
+pub mod sweep;

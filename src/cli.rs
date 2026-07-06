@@ -10,7 +10,9 @@ use crate::commission::{Commission, Slippage};
 use crate::engine::Backtest;
 use crate::execution::SimExecution;
 use crate::feed::load_bars;
+use crate::metrics::Metrics;
 use crate::strategy::{SmaCross, Strategy};
+use crate::sweep::{SweepMetric, expand_params};
 
 #[derive(Parser)]
 #[command(name = "qtfwob", version)]
@@ -65,6 +67,15 @@ struct BacktestArgs {
     /// Write an equity/drawdown chart to this PNG file.
     #[arg(long)]
     report: Option<PathBuf>,
+    /// Run every parameter combination in the strategy spec's `{a,b,...}` sets and rank them.
+    #[arg(long)]
+    sweep: bool,
+    /// Metric to rank a `--sweep` by: sharpe | return | drawdown.
+    #[arg(long, default_value = "sharpe")]
+    metric: String,
+    /// Show at most this many rows of a `--sweep` leaderboard.
+    #[arg(long, default_value_t = 20)]
+    top: usize,
 }
 
 impl BacktestArgs {
@@ -79,7 +90,6 @@ impl BacktestArgs {
             }
         }
         let spec = strategy_spec.context("a strategy is required, e.g. sma-cross:20,50")?;
-        let mut strategy = parse_strategy(&spec)?;
         let exec = SimExecution::new(
             parse_commission(&self.commission)?,
             parse_slippage(&self.slippage)?,
@@ -89,6 +99,12 @@ impl BacktestArgs {
         if bars.is_empty() {
             bail!("no bars to backtest in {}", self.path.display());
         }
+
+        if self.sweep {
+            return self.run_sweep(&symbol, &bars, exec, &spec);
+        }
+
+        let mut strategy = parse_strategy(&spec)?;
         let report = Backtest::new(self.capital, exec).run(&bars, strategy.as_mut());
         let m = &report.metrics;
         println!("symbol            {symbol}");
@@ -110,6 +126,55 @@ impl BacktestArgs {
         if let Some(path) = &self.report {
             crate::report::write_chart(path, &symbol, &bars, &report)?;
             println!("wrote             {}", path.display());
+        }
+        Ok(())
+    }
+
+    /// Runs every parameter combination in `spec` and prints a leaderboard ranked by `--metric`.
+    fn run_sweep(
+        self,
+        symbol: &str,
+        bars: &[crate::model::Bar],
+        exec: SimExecution,
+        spec: &str,
+    ) -> Result<()> {
+        let (name, params) = spec.split_once(':').unwrap_or((spec, ""));
+        let metric = SweepMetric::parse(&self.metric)?;
+        let combos = expand_params(params)?;
+
+        let mut rows: Vec<(String, Metrics)> = Vec::with_capacity(combos.len());
+        for combo in &combos {
+            let run_spec = if params.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name}:{}", combo.join(","))
+            };
+            let mut strategy = parse_strategy(&run_spec)?;
+            let report = Backtest::new(self.capital, exec).run(bars, strategy.as_mut());
+            rows.push((run_spec, report.metrics));
+        }
+        rows.sort_by(|a, b| metric.score(&b.1).total_cmp(&metric.score(&a.1)));
+
+        println!(
+            "{symbol}   bars {}   runs {}   ranked by {}",
+            bars.len(),
+            rows.len(),
+            self.metric
+        );
+        println!(
+            "{:>4}  {:<22} {:>7} {:>10} {:>9} {:>8}",
+            "rank", "strategy", "trades", "return%", "maxDD%", "sharpe"
+        );
+        for (i, (label, m)) in rows.iter().take(self.top).enumerate() {
+            println!(
+                "{:>4}  {:<22} {:>7} {:>10.2} {:>9.2} {:>8.3}",
+                i + 1,
+                label,
+                m.num_trades,
+                m.total_return * 100.0,
+                m.max_drawdown * 100.0,
+                m.sharpe
+            );
         }
         Ok(())
     }
