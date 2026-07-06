@@ -1,0 +1,25 @@
+[package]
+name = "qtfwob"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/stcmz/qtfwob"
+homepage = "https://github.com/stcmz/qtfwob"
+readme = "README.md"
+description = "Event-driven backtesting and trading engine on the fwob/mdfwob toolchain"
+keywords = ["backtest", "trading", "quant", "finance", "fwob"]
+categories = ["command-line-utilities", "finance"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+fwob = "1.13"
+fwob-core = "1.13"
+fwob-v2 = "1.13"
+jiff = "0.2"
+mdfwob-core = "1.6"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }

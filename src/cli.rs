@@ -1,0 +1,139 @@
+//! The `qtfwob` command-line shell over the engine library.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use mdfwob_core::analysis::Interval;
+
+use crate::commission::{Commission, Slippage};
+use crate::engine::Backtest;
+use crate::execution::SimExecution;
+use crate::feed::load_bars;
+use crate::strategy::{SmaCross, Strategy};
+
+#[derive(Parser)]
+#[command(name = "qtfwob", version)]
+#[command(about = "Backtest trading strategies over FWOB market data")]
+pub struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Backtest a strategy over a tick or bar FWOB file.
+    Backtest(BacktestArgs),
+}
+
+impl Cli {
+    pub fn run(self) -> Result<()> {
+        match self.command {
+            Command::Backtest(args) => args.run(),
+        }
+    }
+}
+
+#[derive(Args)]
+#[command(override_usage = "qtfwob backtest PATH [INTERVAL] STRATEGY [OPTIONS]")]
+#[command(after_help = "Tokens (any order):
+  interval:  1s 5m 1h 1d ...   (required for a tick file; ignored for a bar file)
+  strategy:  sma-cross:FAST,SLOW
+
+Options:
+  --capital N            starting cash (default 100000)
+  --commission SPEC      none | per-share:X | per-trade:X | percent:X
+  --slippage SPEC        none | bps:X | per-share:X")]
+struct BacktestArgs {
+    /// Tick or bar FWOB file.
+    path: PathBuf,
+    /// An optional interval token and a required strategy token (see below).
+    #[arg(value_name = "TOKEN", num_args = 0..)]
+    tokens: Vec<String>,
+    /// Starting cash.
+    #[arg(long, default_value_t = 100_000.0)]
+    capital: f64,
+    /// Commission model: none | per-share:X | per-trade:X | percent:X.
+    #[arg(long, default_value = "none")]
+    commission: String,
+    /// Slippage model: none | bps:X | per-share:X.
+    #[arg(long, default_value = "none")]
+    slippage: String,
+}
+
+impl BacktestArgs {
+    fn run(self) -> Result<()> {
+        let mut interval = None;
+        let mut strategy_spec = None;
+        for token in &self.tokens {
+            if let Some(parsed) = Interval::parse(token) {
+                interval = Some(parsed?);
+            } else if strategy_spec.replace(token.clone()).is_some() {
+                bail!("more than one strategy token given");
+            }
+        }
+        let spec = strategy_spec.context("a strategy is required, e.g. sma-cross:20,50")?;
+        let mut strategy = parse_strategy(&spec)?;
+        let exec = SimExecution::new(
+            parse_commission(&self.commission)?,
+            parse_slippage(&self.slippage)?,
+        );
+
+        let (symbol, bars) = load_bars(&self.path, interval)?;
+        if bars.is_empty() {
+            bail!("no bars to backtest in {}", self.path.display());
+        }
+        let report = Backtest::new(self.capital, exec).run(&bars, strategy.as_mut());
+        let m = &report.metrics;
+        println!("symbol            {symbol}");
+        println!("bars              {}", report.equity.len());
+        println!("trades            {}", m.num_trades);
+        println!("win rate          {:.1}%", m.win_rate * 100.0);
+        println!("start equity      {:.2}", m.start_equity);
+        println!("end equity        {:.2}", m.end_equity);
+        println!("total return      {:.2}%", m.total_return * 100.0);
+        println!("max drawdown      {:.2}%", m.max_drawdown * 100.0);
+        println!("sharpe (per-bar)  {:.3}", m.sharpe);
+        Ok(())
+    }
+}
+
+fn parse_strategy(spec: &str) -> Result<Box<dyn Strategy>> {
+    let (name, params) = spec.split_once(':').unwrap_or((spec, ""));
+    match name {
+        "sma-cross" => {
+            let nums: Vec<usize> = params
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::parse)
+                .collect::<Result<_, _>>()
+                .context("sma-cross parameters must be integers, e.g. sma-cross:20,50")?;
+            let [fast, slow] = nums[..] else {
+                bail!("sma-cross needs FAST,SLOW, e.g. sma-cross:20,50");
+            };
+            Ok(Box::new(SmaCross::new(fast, slow)))
+        }
+        other => bail!("unknown strategy {other:?}; available: sma-cross"),
+    }
+}
+
+fn parse_commission(spec: &str) -> Result<Commission> {
+    let (kind, value) = spec.split_once(':').unwrap_or((spec, ""));
+    Ok(match kind {
+        "none" => Commission::None,
+        "per-share" => Commission::PerShare(value.parse().context("per-share value")?),
+        "per-trade" => Commission::PerTrade(value.parse().context("per-trade value")?),
+        "percent" => Commission::Percent(value.parse().context("percent value")?),
+        other => bail!("unknown commission {other:?}; use none|per-share:X|per-trade:X|percent:X"),
+    })
+}
+
+fn parse_slippage(spec: &str) -> Result<Slippage> {
+    let (kind, value) = spec.split_once(':').unwrap_or((spec, ""));
+    Ok(match kind {
+        "none" => Slippage::None,
+        "bps" => Slippage::Bps(value.parse().context("bps value")?),
+        "per-share" => Slippage::PerShare(value.parse().context("per-share value")?),
+        other => bail!("unknown slippage {other:?}; use none|bps:X|per-share:X"),
+    })
+}
