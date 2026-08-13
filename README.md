@@ -52,28 +52,29 @@ A strategy is a Rust type implementing one trait. It reads features from the sam
 `mdfwob` uses (`Sma`, `Ema`, `Rsi`, …) and returns orders, which fill on the next bar.
 
 ```rust
-use qtfwob::model::Order;
+use qtfwob::model::{Order, SymbolId};
 use qtfwob::strategy::{Ctx, Strategy};
 
-pub struct SmaCross { pub fast: usize, pub slow: usize, pub qty: f64 }
+pub struct SmaCross { pub symbol: SymbolId, pub fast: usize, pub slow: usize, pub qty: f64 }
 
 impl Strategy for SmaCross {
     // Stay flat until the slow average is warm — no cold-start trades, no look-ahead.
     fn warmup(&self) -> usize { self.slow }
 
     fn on_bar(&mut self, ctx: &Ctx<'_>) -> Vec<Order> {
-        let (Some(fast), Some(slow)) = (ctx.sma(self.fast), ctx.sma(self.slow)) else {
+        let s = self.symbol;
+        let (Some(fast), Some(slow)) = (ctx.sma(s, self.fast), ctx.sma(s, self.slow)) else {
             return vec![];
         };
         // Cross detection compares this bar to the previous one — the future is never in scope.
-        let up = ctx.indicator_prev(mdfwob_core::analysis::Sma { period: self.fast })
-            <= ctx.indicator_prev(mdfwob_core::analysis::Sma { period: self.slow })
+        let up = ctx.indicator_prev(s, mdfwob_core::analysis::Sma { period: self.fast })
+            <= ctx.indicator_prev(s, mdfwob_core::analysis::Sma { period: self.slow })
             && fast > slow;
 
-        if up && ctx.position().is_flat() {
-            vec![Order::buy(self.qty)]
-        } else if fast < slow && ctx.position().is_long() {
-            vec![Order::sell(ctx.position().qty.abs())]
+        if up && ctx.position(s).is_flat() {
+            vec![Order::buy(s, self.qty)]
+        } else if fast < slow && ctx.position(s).is_long() {
+            vec![Order::sell(s, ctx.position(s).qty.abs())]
         } else {
             vec![]
         }
@@ -81,9 +82,18 @@ impl Strategy for SmaCross {
 }
 ```
 
-`Ctx` exposes `position()`, `cash()`, `equity()`, `bar()`, `time()`, `indicator(ind)` /
-`indicator_prev(ind)` (any `mdfwob_core` indicator), and the sugar `sma(n)` / `rsi(n)`. Orders are
-built with `Order::{buy, sell, market, limit, stop, stop_limit, trailing_stop}`.
+A run covers a **panel** of symbols on one union calendar, each addressed by a `SymbolId`. `Ctx`
+exposes `ids()`, `name(s)`, `bar(s)`, `mark(s)`, `history(s)`, `position(s)`, `cash()`, `equity()`,
+`time()`, `indicator(s, ind)` / `indicator_prev(s, ind)` (any `mdfwob_core` indicator), and the
+sugar `sma(s, n)` / `rsi(s, n)`. Orders are built with
+`Order::{buy, sell, market, limit, stop, stop_limit, trailing_stop}`, all taking the symbol first.
+
+Two distinctions the panel keeps deliberately separate: `bar(s)` returns `None` when a symbol had
+no session — so no fill is possible — while `mark(s)` forward-fills the last close, so a held
+position stays valued through a gap instead of dropping out of equity and manufacturing a drawdown.
+
+`Ctx`'s fields are private and every accessor is clamped to the current bar, so cross-sectional
+logic cannot reach forward even by accident.
 
 ## Usage
 
@@ -133,7 +143,7 @@ to 0.2 s**. Two guards keep that from being a footgun:
 
 Sidecars hold raw bars and adjustment happens after, so the result is identical
 either way — and recording a new split never invalidates a materialized file.
-Build them with `mdfwob refresh SYMBOL.fwob 1d rth`.
+Build them with `mdfwob sync SYMBOL.fwob 1d rth`.
 
 ### Parameter sweeps
 

@@ -127,7 +127,7 @@ fn resolve_sidecar(
     if tick_last >= next {
         bail!(
             "{} is stale.\n  sidecar ends {}\n  source has ticks through {}\nRefresh it with: \
-             mdfwob refresh {} {} {}",
+             mdfwob sync {} {} {}",
             side.display(),
             format_epoch_tz(bars_last, tz),
             format_epoch_tz(tick_last, tz),
