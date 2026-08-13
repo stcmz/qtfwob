@@ -4,12 +4,12 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use mdfwob_core::analysis::Interval;
+use mdfwob_core::analysis::{ActionTable, AdjustmentMode, Interval, load_actions};
 
 use crate::commission::{Commission, Slippage};
 use crate::engine::Backtest;
 use crate::execution::SimExecution;
-use crate::feed::load_bars;
+use crate::feed::{FeedOptions, load_bars};
 use crate::metrics::Metrics;
 use crate::strategy::{SmaCross, Strategy};
 use crate::sweep::{SweepMetric, expand_params};
@@ -45,7 +45,13 @@ impl Cli {
 Options:
   --capital N            starting cash (default 100000)
   --commission SPEC      none | per-share:X | per-trade:X | percent:X
-  --slippage SPEC        none | bps:X | per-share:X")]
+  --slippage SPEC        none | bps:X | per-share:X
+  --extended             include pre/post-market (default: regular hours only)
+  --session HH:MM-HH:MM  override the session window
+  --tz IANA              timezone the session is expressed in
+  --adjust MODE          raw | split-only (default) | total-return
+  --actions FILE.toml    corporate actions ([actions] table)
+  --no-sidecar           resample from source, ignoring any .bars.fwob")]
 struct BacktestArgs {
     /// Tick or bar FWOB file.
     path: PathBuf,
@@ -76,6 +82,27 @@ struct BacktestArgs {
     /// Show at most this many rows of a `--sweep` leaderboard.
     #[arg(long, default_value_t = 20)]
     top: usize,
+    /// Include pre/post-market activity (default: regular trading hours only).
+    #[arg(long)]
+    extended: bool,
+    /// Session window as HH:MM-HH:MM, overriding the regular/extended default.
+    #[arg(long)]
+    session: Option<String>,
+    /// IANA timezone the session is expressed in.
+    #[arg(long, default_value = mdfwob_core::analysis::config::DEFAULT_TZ)]
+    tz: String,
+    /// Emit flat bars for empty buckets inside a session.
+    #[arg(long)]
+    fill: bool,
+    /// Corporate-action handling: raw | split-only | total-return.
+    #[arg(long, default_value = "split-only")]
+    adjust: String,
+    /// TOML file holding an `[actions]` table (other sections are ignored).
+    #[arg(long)]
+    actions: Option<PathBuf>,
+    /// Ignore any materialized `<symbol>.<interval>.bars.fwob` and resample from the source.
+    #[arg(long)]
+    no_sidecar: bool,
 }
 
 impl BacktestArgs {
@@ -95,7 +122,34 @@ impl BacktestArgs {
             parse_slippage(&self.slippage)?,
         );
 
-        let (symbol, bars) = load_bars(&self.path, interval)?;
+        let adjust = AdjustmentMode::from_token(&self.adjust).with_context(|| {
+            format!(
+                "unknown --adjust {:?}; expected raw, split-only, or total-return",
+                self.adjust
+            )
+        })?;
+        let actions = match &self.actions {
+            Some(path) => load_actions(path)?,
+            None => ActionTable::default(),
+        };
+        if adjust != AdjustmentMode::Raw && actions.is_empty() {
+            // Silence here would look identical to "this symbol never split", so say it once.
+            tracing::warn!(
+                "no corporate actions loaded; pass --actions FILE.toml if this symbol has splits"
+            );
+        }
+        let feed = FeedOptions {
+            interval,
+            tz: self.tz.clone(),
+            hours: self.session.clone(),
+            use_rth: !self.extended,
+            fill: self.fill,
+            adjust,
+            actions,
+            use_sidecar: !self.no_sidecar,
+            ..Default::default()
+        };
+        let (symbol, bars) = load_bars(&self.path, &feed)?;
         if bars.is_empty() {
             bail!("no bars to backtest in {}", self.path.display());
         }

@@ -104,7 +104,36 @@ Options:
 --slippage SPEC        none | bps:X | per-share:X
 --output DIR           write <symbol>.trades.fwob and <symbol>.equity.fwob
 --report FILE.png      write an equity + drawdown chart over the price candles
+--extended             include pre/post-market (default: regular hours only)
+--session HH:MM-HH:MM  override the session window
+--tz IANA              timezone the session is expressed in
+--adjust MODE          raw | split-only (default) | total-return
+--actions FILE.toml    corporate actions ([actions] table)
+--no-sidecar           resample from source, ignoring any .bars.fwob
 ```
+
+## Sessions, splits, and sidecars
+
+Bars are built over **regular trading hours by default**. Pre/post-market prints
+are thin and distort the range — for MSFT on 2026-08-03, extended hours widen the
+low from $423.64 to $379.83 — so including them is opt-in via `--extended`.
+
+Stored prices are raw trade prints, so **splits are corrected on read** from an
+`[actions]` table (see the mdfwob README). AAPL's 2020 4-for-1 otherwise reads as
+a −74% day. `--adjust raw` is available but must be asked for.
+
+When a materialized `<SYMBOL>.<INTERVAL>.<rth|ext>.bars.fwob` sits beside a tick
+file, it is read instead of resampling — for a decade of MSFT that is **52 s down
+to 0.2 s**. Two guards keep that from being a footgun:
+
+- The session is part of the filename, because it is part of the contents. A run
+  asking for extended hours will not silently receive regular-hours bars.
+- A sidecar older than its source is **refused**, with the command to refresh it.
+  Both checks are O(1) header reads.
+
+Sidecars hold raw bars and adjustment happens after, so the result is identical
+either way — and recording a new split never invalidates a materialized file.
+Build them with `mdfwob refresh SYMBOL.fwob 1d rth`.
 
 ### Parameter sweeps
 

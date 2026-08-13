@@ -3,20 +3,37 @@
 
 use mdfwob_core::analysis::{Indicator, Rsi, Sma};
 
+use crate::features::FeatureCache;
 use crate::model::{Bar, Fill, Order, Position};
 
-/// The read-only view a strategy is given on each closed bar. Indicators are
-/// computed over the bars seen so far, so they can never peek at the future.
+/// The read-only view a strategy is given on each closed bar.
+///
+/// Holds the full series plus the index of the current bar. That is an implementation detail the
+/// strategy can never observe: `bars` is private and every accessor is clamped to `..=t`, so no
+/// strategy can reach a bar it should not have seen yet. Indicator lookups go through a
+/// [`FeatureCache`], which is equivalent to computing over the prefix because every indicator is
+/// causal — see the module docs on [`crate::features`].
 pub struct Ctx<'a> {
     bars: &'a [Bar],
+    t: usize,
+    feats: &'a FeatureCache,
     position: Position,
     cash: f64,
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(bars: &'a [Bar], position: Position, cash: f64) -> Self {
+    pub(crate) fn new(
+        bars: &'a [Bar],
+        t: usize,
+        feats: &'a FeatureCache,
+        position: Position,
+        cash: f64,
+    ) -> Self {
+        debug_assert!(t < bars.len(), "current bar index out of range");
         Self {
             bars,
+            t,
+            feats,
             position,
             cash,
         }
@@ -29,7 +46,11 @@ impl<'a> Ctx<'a> {
         self.cash
     }
     pub fn bar(&self) -> &Bar {
-        self.bars.last().expect("ctx always has at least one bar")
+        &self.bars[self.t]
+    }
+    /// Every bar through the current one. Never includes the future.
+    pub fn history(&self) -> &[Bar] {
+        &self.bars[..=self.t]
     }
     pub fn time(&self) -> u32 {
         self.bar().time
@@ -39,18 +60,14 @@ impl<'a> Ctx<'a> {
     }
 
     /// The indicator's value on the current bar (`None` during its warm-up).
-    ///
-    /// Recomputes over the prefix each call; fine for research-scale bar counts, and a
-    /// precompute cache is a later optimization.
     pub fn indicator<I: Indicator>(&self, ind: I) -> Option<f64> {
-        ind.compute(self.bars).last().copied().flatten()
+        self.feats.value(&ind, self.bars, self.t)
     }
 
     /// The indicator's value on the previous bar (for cross detection).
     pub fn indicator_prev<I: Indicator>(&self, ind: I) -> Option<f64> {
-        let values = ind.compute(self.bars);
-        let n = values.len();
-        if n < 2 { None } else { values[n - 2] }
+        let prev = self.t.checked_sub(1)?;
+        self.feats.value(&ind, self.bars, prev)
     }
 
     pub fn sma(&self, period: usize) -> Option<f64> {

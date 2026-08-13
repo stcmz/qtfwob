@@ -379,9 +379,9 @@ dependencies = [
 
 [[package]]
 name = "fwob"
-version = "1.13.0"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cf91bcdad1055295ba7fb94d5d59a1cfca9552f881eccbbded4224da244f5e4"
+checksum = "c378a948489546a5ed1bfe67b58bd4f2014ecf975c0cfcbfa662865f3eb41761"
 dependencies = [
  "anyhow",
  "clap",
@@ -398,9 +398,9 @@ dependencies = [
 
 [[package]]
 name = "fwob-core"
-version = "1.13.0"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d8763f98a3687142476e071884cd0536acfe414809c2cc3217785a2c6b36f87"
+checksum = "8f096cd8ca96182080d883e76c8594ae5a11cfff0084ec34486996cbebfcf65e"
 dependencies = [
  "fwob-derive",
  "rust_decimal",
@@ -409,9 +409,9 @@ dependencies = [
 
 [[package]]
 name = "fwob-derive"
-version = "1.13.0"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cf4bde69168aa5c3ccdded69e483714d9426f7eeacec96820f2b478a9d16a30"
+checksum = "2c8e0f9e5ec5757c791be5da1871dd02942daf4cf2e7a400fe7414a5816c2f92"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -420,9 +420,9 @@ dependencies = [
 
 [[package]]
 name = "fwob-v1"
-version = "1.13.0"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46277a90e1f7c557c9eb20127868c8462bc704834ab4ce22e6f3e1926019bb3a"
+checksum = "e20021de6b2df7bba2e781ddfb20b609440275440653ad3583b83d23682a4629"
 dependencies = [
  "byteorder",
  "fwob-core",
@@ -431,9 +431,9 @@ dependencies = [
 
 [[package]]
 name = "fwob-v2"
-version = "1.13.0"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3f8f67c88a2e659c9345be9ee36de9c4420ad2efa459dcf40b51b7e65aa7ca8"
+checksum = "98eacd340835a2ae38946ff951dab54d2263531a90bcb74039be621a3d4cba10"
 dependencies = [
  "byteorder",
  "crc32fast",
@@ -597,9 +597,9 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "lz4_flex"
-version = "0.13.1"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ef0d4ed8669f8f8826eb00dc878084aa8f253506c4fd5e8f58f5bce72ddb97e"
+checksum = "ecbdfe44b1bd960b68170b417450a628c43f7cf56bb3c5317e61cb230ee7f226"
 dependencies = [
  "twox-hash",
 ]
@@ -615,9 +615,7 @@ dependencies = [
 
 [[package]]
 name = "mdfwob-core"
-version = "1.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca36efb55af8c8d976bea3e0266df9531f49e9ef1c8f128d1f06cc1130f3f412"
+version = "1.11.2"
 dependencies = [
  "anyhow",
  "font8x8",

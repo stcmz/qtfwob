@@ -6,6 +6,7 @@
 //! through the current bar; fills land on the next.
 
 use crate::execution::{ExecutionModel, SimExecution, Working};
+use crate::features::FeatureCache;
 use crate::metrics::{BacktestReport, EquityPoint, compute_metrics};
 use crate::model::Bar;
 use crate::portfolio::{Account, Portfolio};
@@ -28,6 +29,9 @@ impl Backtest {
         let mut resting: Vec<Working> = Vec::new();
         let mut equity: Vec<EquityPoint> = Vec::with_capacity(bars.len());
         let warmup = strategy.warmup();
+        // One cache per run: each indicator is computed once over the whole series, then indexed
+        // by bar. Safe because indicators are causal (see `crate::features`).
+        let feats = FeatureCache::new();
 
         for (i, bar) in bars.iter().enumerate() {
             // 1) Step orders resting from the previous bar; carry unfilled ones forward.
@@ -53,7 +57,7 @@ impl Backtest {
 
             // 3) After warm-up, the strategy decides; new orders rest for the next bar.
             if i + 1 >= warmup {
-                let ctx = Ctx::new(&bars[..=i], portfolio.position(), portfolio.cash());
+                let ctx = Ctx::new(bars, i, &feats, portfolio.position(), portfolio.cash());
                 resting.extend(strategy.on_bar(&ctx).into_iter().map(Working::new));
             }
         }

@@ -13,6 +13,7 @@ pub mod cli;
 pub mod commission;
 pub mod engine;
 pub mod execution;
+pub mod features;
 pub mod feed;
 pub mod metrics;
 pub mod model;
