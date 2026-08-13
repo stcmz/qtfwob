@@ -95,7 +95,7 @@ fn the_cache_returns_exactly_what_prefix_computation_would() {
     for ind in indicators() {
         for t in 0..bars.len() {
             let expected = ind.compute(&bars[..=t]).last().copied().flatten();
-            let actual = cache.value(ind.as_ref(), &bars, t);
+            let actual = cache.value(0, ind.as_ref(), &bars, t);
             assert_eq!(
                 expected.map(f64::to_bits),
                 actual.map(f64::to_bits),
@@ -117,10 +117,10 @@ fn a_cache_is_not_reused_across_a_different_series() {
     }
     let sma = Sma { period: 10 };
 
-    let from_a = cache.value(&sma, &a, 40).unwrap();
+    let from_a = cache.value(0, &sma, &a, 40).unwrap();
     // Same length but different data: the cache keys on the indicator, so this is the one case it
     // cannot detect. Documented behavior — a cache belongs to a single run over a single series.
-    let stale = cache.value(&sma, &b, 40).unwrap();
+    let stale = cache.value(0, &sma, &b, 40).unwrap();
     assert!(
         (from_a - stale).abs() < 1e-9,
         "same-length series reuses the column by design"
@@ -128,6 +128,6 @@ fn a_cache_is_not_reused_across_a_different_series() {
 
     // A different length does force a recompute.
     let c = series(90);
-    let fresh = cache.value(&sma, &c, 40).unwrap();
+    let fresh = cache.value(0, &sma, &c, 40).unwrap();
     assert!(fresh.is_finite());
 }

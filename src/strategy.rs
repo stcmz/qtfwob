@@ -1,80 +1,110 @@
-//! Strategy authoring: the [`Strategy`] trait, the read-only [`Ctx`] a strategy
-//! sees each bar (indicators come straight from `mdfwob_core`), and built-ins.
+//! Strategy authoring: the [`Strategy`] trait, the read-only [`Ctx`] a strategy sees each bar
+//! (indicators come straight from `mdfwob_core`), and built-ins.
 
 use mdfwob_core::analysis::{Indicator, Rsi, Sma};
 
 use crate::features::FeatureCache;
-use crate::model::{Bar, Fill, Order, Position};
+use crate::model::{Bar, Fill, Order, Position, SymbolId};
+use crate::portfolio::{Account, Portfolio};
+use crate::universe::Panel;
 
 /// The read-only view a strategy is given on each closed bar.
 ///
-/// Holds the full series plus the index of the current bar. That is an implementation detail the
-/// strategy can never observe: `bars` is private and every accessor is clamped to `..=t`, so no
-/// strategy can reach a bar it should not have seen yet. Indicator lookups go through a
-/// [`FeatureCache`], which is equivalent to computing over the prefix because every indicator is
-/// causal — see the module docs on [`crate::features`].
+/// Holds the whole panel plus the index of the current timestamp. That is an implementation detail
+/// no strategy can observe: the fields are private and every accessor is clamped to `..=t`, so a
+/// strategy cannot reach a bar it should not have seen. This is the invariant that makes the
+/// engine's non-anticipation guarantee real, so it is enforced by the type rather than by care.
 pub struct Ctx<'a> {
-    bars: &'a [Bar],
+    panel: &'a Panel,
     t: usize,
     feats: &'a FeatureCache,
-    position: Position,
-    cash: f64,
+    portfolio: &'a Portfolio,
 }
 
 impl<'a> Ctx<'a> {
     pub(crate) fn new(
-        bars: &'a [Bar],
+        panel: &'a Panel,
         t: usize,
         feats: &'a FeatureCache,
-        position: Position,
-        cash: f64,
+        portfolio: &'a Portfolio,
     ) -> Self {
-        debug_assert!(t < bars.len(), "current bar index out of range");
+        debug_assert!(t < panel.bars(), "current bar index out of range");
         Self {
-            bars,
+            panel,
             t,
             feats,
-            position,
-            cash,
+            portfolio,
         }
     }
 
-    pub fn position(&self) -> Position {
-        self.position
+    /// Every symbol in the panel, indexed by [`SymbolId`].
+    pub fn symbols(&self) -> &[String] {
+        self.panel.symbols()
+    }
+    pub fn len(&self) -> usize {
+        self.panel.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.panel.is_empty()
+    }
+    /// Iterator over every symbol id, for cross-sectional logic.
+    pub fn ids(&self) -> impl Iterator<Item = SymbolId> {
+        0..self.panel.len() as SymbolId
+    }
+    pub fn name(&self, symbol: SymbolId) -> &str {
+        self.panel.name(symbol)
+    }
+    pub fn id(&self, symbol: &str) -> Option<SymbolId> {
+        self.panel.id(symbol)
+    }
+
+    /// This symbol's bar at the current timestamp, or `None` when it had no session — in which
+    /// case an order for it cannot fill on the next bar either.
+    pub fn bar(&self, symbol: SymbolId) -> Option<&Bar> {
+        self.panel.bar(symbol, self.t)
+    }
+    /// Last known close, forward-filled across gaps.
+    pub fn mark(&self, symbol: SymbolId) -> Option<f64> {
+        self.panel.mark(symbol, self.t)
+    }
+    /// Every bar of this symbol through the current timestamp. Never includes the future.
+    pub fn history(&self, symbol: SymbolId) -> &[Bar] {
+        self.panel.history_through(symbol, self.t)
+    }
+    /// The current timestamp on the panel's calendar.
+    pub fn time(&self) -> u32 {
+        self.panel.times()[self.t]
+    }
+
+    pub fn position(&self, symbol: SymbolId) -> Position {
+        self.portfolio.position(symbol)
     }
     pub fn cash(&self) -> f64 {
-        self.cash
+        self.portfolio.cash()
     }
-    pub fn bar(&self) -> &Bar {
-        &self.bars[self.t]
-    }
-    /// Every bar through the current one. Never includes the future.
-    pub fn history(&self) -> &[Bar] {
-        &self.bars[..=self.t]
-    }
-    pub fn time(&self) -> u32 {
-        self.bar().time
-    }
+    /// Mark-to-market equity across every position plus cash.
     pub fn equity(&self) -> f64 {
-        self.cash + self.position.qty * self.bar().close
+        self.portfolio.equity(&self.panel.marks(self.t))
     }
 
-    /// The indicator's value on the current bar (`None` during its warm-up).
-    pub fn indicator<I: Indicator>(&self, ind: I) -> Option<f64> {
-        self.feats.value(&ind, self.bars, self.t)
+    /// The indicator's value for `symbol` on its most recent bar at or before now (`None` during
+    /// warm-up, or before the symbol has any bars).
+    pub fn indicator<I: Indicator>(&self, symbol: SymbolId, ind: I) -> Option<f64> {
+        let i = self.panel.cursor(symbol, self.t)?;
+        self.feats.value(symbol, &ind, self.panel.series(symbol), i)
     }
 
-    /// The indicator's value on the previous bar (for cross detection).
-    pub fn indicator_prev<I: Indicator>(&self, ind: I) -> Option<f64> {
-        let prev = self.t.checked_sub(1)?;
-        self.feats.value(&ind, self.bars, prev)
+    /// The indicator's value one bar earlier, for cross detection.
+    pub fn indicator_prev<I: Indicator>(&self, symbol: SymbolId, ind: I) -> Option<f64> {
+        let i = self.panel.cursor(symbol, self.t)?.checked_sub(1)?;
+        self.feats.value(symbol, &ind, self.panel.series(symbol), i)
     }
 
-    pub fn sma(&self, period: usize) -> Option<f64> {
-        self.indicator(Sma { period })
+    pub fn sma(&self, symbol: SymbolId, period: usize) -> Option<f64> {
+        self.indicator(symbol, Sma { period })
     }
-    pub fn rsi(&self, period: usize) -> Option<f64> {
-        self.indicator(Rsi { period })
+    pub fn rsi(&self, symbol: SymbolId, period: usize) -> Option<f64> {
+        self.indicator(symbol, Rsi { period })
     }
 }
 
@@ -90,16 +120,19 @@ pub trait Strategy {
     fn on_fill(&mut self, _fill: &Fill) {}
 }
 
-/// Built-in fast/slow SMA crossover: go long one unit on an up-cross, flatten on a down-cross.
+/// Built-in fast/slow SMA crossover on one symbol: go long one unit on an up-cross, flatten on a
+/// down-cross.
 pub struct SmaCross {
+    pub symbol: SymbolId,
     pub fast: usize,
     pub slow: usize,
     pub qty: f64,
 }
 
 impl SmaCross {
-    pub fn new(fast: usize, slow: usize) -> Self {
+    pub fn new(symbol: SymbolId, fast: usize, slow: usize) -> Self {
         Self {
+            symbol,
             fast,
             slow,
             qty: 1.0,
@@ -113,22 +146,23 @@ impl Strategy for SmaCross {
     }
 
     fn on_bar(&mut self, ctx: &Ctx<'_>) -> Vec<Order> {
-        let (Some(fast), Some(slow)) = (ctx.sma(self.fast), ctx.sma(self.slow)) else {
+        let s = self.symbol;
+        let (Some(fast), Some(slow)) = (ctx.sma(s, self.fast), ctx.sma(s, self.slow)) else {
             return vec![];
         };
         let (Some(prev_fast), Some(prev_slow)) = (
-            ctx.indicator_prev(Sma { period: self.fast }),
-            ctx.indicator_prev(Sma { period: self.slow }),
+            ctx.indicator_prev(s, Sma { period: self.fast }),
+            ctx.indicator_prev(s, Sma { period: self.slow }),
         ) else {
             return vec![];
         };
         let crossed_up = prev_fast <= prev_slow && fast > slow;
         let crossed_down = prev_fast >= prev_slow && fast < slow;
 
-        if crossed_up && ctx.position().is_flat() {
-            vec![Order::buy(self.qty)]
-        } else if crossed_down && ctx.position().is_long() {
-            vec![Order::sell(ctx.position().qty.abs())]
+        if crossed_up && ctx.position(s).is_flat() {
+            vec![Order::buy(s, self.qty)]
+        } else if crossed_down && ctx.position(s).is_long() {
+            vec![Order::sell(s, ctx.position(s).qty.abs())]
         } else {
             vec![]
         }

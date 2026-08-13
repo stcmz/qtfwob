@@ -2,6 +2,8 @@
 
 pub use mdfwob_core::analysis::Bar;
 
+pub use crate::universe::SymbolId;
+
 /// Direction of an order or position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -37,48 +39,55 @@ pub enum OrderKind {
 /// An order submitted by a strategy. `qty` is always positive; `side` gives direction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Order {
+    /// Which symbol this order is for, as an index into the panel.
+    pub symbol: SymbolId,
     pub side: Side,
     pub qty: f64,
     pub kind: OrderKind,
 }
 
 impl Order {
-    pub fn market(side: Side, qty: f64) -> Self {
+    pub fn market(symbol: SymbolId, side: Side, qty: f64) -> Self {
         Self {
+            symbol,
             side,
             qty,
             kind: OrderKind::Market,
         }
     }
-    pub fn buy(qty: f64) -> Self {
-        Self::market(Side::Long, qty)
+    pub fn buy(symbol: SymbolId, qty: f64) -> Self {
+        Self::market(symbol, Side::Long, qty)
     }
-    pub fn sell(qty: f64) -> Self {
-        Self::market(Side::Short, qty)
+    pub fn sell(symbol: SymbolId, qty: f64) -> Self {
+        Self::market(symbol, Side::Short, qty)
     }
-    pub fn limit(side: Side, qty: f64, limit: f64) -> Self {
+    pub fn limit(symbol: SymbolId, side: Side, qty: f64, limit: f64) -> Self {
         Self {
+            symbol,
             side,
             qty,
             kind: OrderKind::Limit { limit },
         }
     }
-    pub fn stop(side: Side, qty: f64, stop: f64) -> Self {
+    pub fn stop(symbol: SymbolId, side: Side, qty: f64, stop: f64) -> Self {
         Self {
+            symbol,
             side,
             qty,
             kind: OrderKind::Stop { stop },
         }
     }
-    pub fn stop_limit(side: Side, qty: f64, stop: f64, limit: f64) -> Self {
+    pub fn stop_limit(symbol: SymbolId, side: Side, qty: f64, stop: f64, limit: f64) -> Self {
         Self {
+            symbol,
             side,
             qty,
             kind: OrderKind::StopLimit { stop, limit },
         }
     }
-    pub fn trailing_stop(side: Side, qty: f64, offset: f64) -> Self {
+    pub fn trailing_stop(symbol: SymbolId, side: Side, qty: f64, offset: f64) -> Self {
         Self {
+            symbol,
             side,
             qty,
             kind: OrderKind::TrailingStop { offset },
@@ -89,6 +98,7 @@ impl Order {
 /// A completed fill against an order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fill {
+    pub symbol: SymbolId,
     pub time: u32,
     pub side: Side,
     pub qty: f64,
@@ -120,6 +130,7 @@ impl Position {
 /// A closed (or partially closed) trade, emitted when a position is reduced or flipped.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Trade {
+    pub symbol: SymbolId,
     pub entry_time: u32,
     pub exit_time: u32,
     /// Side of the position that was closed.

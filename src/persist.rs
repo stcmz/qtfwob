@@ -142,6 +142,7 @@ mod tests {
     fn artifacts_round_trip_through_fwob() {
         let dir = std::env::temp_dir().join(format!("qtfwob-persist-{}", std::process::id()));
         let trades = vec![Trade {
+            symbol: 0,
             entry_time: 100,
             exit_time: 200,
             side: Side::Long,

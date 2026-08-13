@@ -22,16 +22,20 @@ use std::sync::Arc;
 
 use mdfwob_core::analysis::Indicator;
 
-use crate::model::Bar;
+use crate::model::{Bar, SymbolId};
 
-/// Memoizes indicator columns for one bar series.
+/// One indicator's values, aligned to a symbol's own series. Shared, so a column computed once can
+/// be handed out cheaply.
+pub type Column = Arc<Vec<Option<f64>>>;
+
+/// Memoizes indicator columns per symbol.
 ///
-/// Keyed by [`Indicator::name`], which encodes the kind and its parameters (`sma_20`, `rsi_14`),
-/// so distinct parameterizations never collide. Interior mutability keeps the cache usable behind
-/// the shared `&Ctx` a strategy receives.
+/// Keyed by symbol plus [`Indicator::name`], which encodes the kind and its parameters (`sma_20`,
+/// `rsi_14`), so neither distinct parameterizations nor distinct symbols can collide. Interior
+/// mutability keeps the cache usable behind the shared `&Ctx` a strategy receives.
 #[derive(Default)]
 pub struct FeatureCache {
-    cols: RefCell<HashMap<String, Arc<Vec<Option<f64>>>>>,
+    cols: RefCell<HashMap<(SymbolId, String), Column>>,
 }
 
 impl FeatureCache {
@@ -40,8 +44,8 @@ impl FeatureCache {
     }
 
     /// The indicator's full column, computing and memoizing it on first use.
-    pub fn column(&self, ind: &dyn Indicator, bars: &[Bar]) -> Arc<Vec<Option<f64>>> {
-        let key = ind.name();
+    pub fn column(&self, symbol: SymbolId, ind: &dyn Indicator, bars: &[Bar]) -> Column {
+        let key = (symbol, ind.name());
         {
             let cols = self.cols.borrow();
             if let Some(col) = cols.get(&key) {
@@ -58,8 +62,14 @@ impl FeatureCache {
     }
 
     /// The indicator's value at bar `t`, or `None` during warm-up or past the end.
-    pub fn value(&self, ind: &dyn Indicator, bars: &[Bar], t: usize) -> Option<f64> {
-        self.column(ind, bars).get(t).copied().flatten()
+    pub fn value(
+        &self,
+        symbol: SymbolId,
+        ind: &dyn Indicator,
+        bars: &[Bar],
+        t: usize,
+    ) -> Option<f64> {
+        self.column(symbol, ind, bars).get(t).copied().flatten()
     }
 
     /// Number of distinct columns held.
@@ -106,8 +116,8 @@ mod tests {
     fn a_column_is_computed_once_and_reused() {
         let b = ramp(50);
         let cache = FeatureCache::new();
-        let first = cache.column(&Sma { period: 10 }, &b);
-        let second = cache.column(&Sma { period: 10 }, &b);
+        let first = cache.column(0, &Sma { period: 10 }, &b);
+        let second = cache.column(0, &Sma { period: 10 }, &b);
         assert!(Arc::ptr_eq(&first, &second), "second call should be cached");
         assert_eq!(cache.len(), 1);
     }
@@ -116,10 +126,31 @@ mod tests {
     fn distinct_parameters_get_distinct_columns() {
         let b = ramp(50);
         let cache = FeatureCache::new();
-        cache.column(&Sma { period: 10 }, &b);
-        cache.column(&Sma { period: 20 }, &b);
-        cache.column(&Rsi { period: 10 }, &b);
+        cache.column(0, &Sma { period: 10 }, &b);
+        cache.column(0, &Sma { period: 20 }, &b);
+        cache.column(0, &Rsi { period: 10 }, &b);
         assert_eq!(cache.len(), 3);
+    }
+
+    /// Two symbols share indicator names, so a cache keyed only on the name would serve one
+    /// symbol's values for the other — silently, and with plausible numbers.
+    #[test]
+    fn symbols_do_not_share_a_column() {
+        let cache = FeatureCache::new();
+        let a = ramp(50);
+        let b: Vec<Bar> = a
+            .iter()
+            .map(|bar| Bar {
+                close: bar.close + 100.0,
+                ..*bar
+            })
+            .collect();
+        let sma = Sma { period: 10 };
+
+        let va = cache.value(0, &sma, &a, 40).unwrap();
+        let vb = cache.value(1, &sma, &b, 40).unwrap();
+        assert_eq!(cache.len(), 2, "one column per symbol");
+        assert!((vb - va - 100.0).abs() < 1e-9, "{va} vs {vb}");
     }
 
     #[test]
@@ -127,8 +158,8 @@ mod tests {
         let cache = FeatureCache::new();
         let short = ramp(30);
         let long = ramp(60);
-        assert_eq!(cache.column(&Sma { period: 5 }, &short).len(), 30);
-        assert_eq!(cache.column(&Sma { period: 5 }, &long).len(), 60);
+        assert_eq!(cache.column(0, &Sma { period: 5 }, &short).len(), 30);
+        assert_eq!(cache.column(0, &Sma { period: 5 }, &long).len(), 60);
     }
 
     #[test]
@@ -136,11 +167,11 @@ mod tests {
         let b = ramp(20);
         let cache = FeatureCache::new();
         let sma = Sma { period: 5 };
-        assert!(cache.value(&sma, &b, 0).is_none(), "warm-up");
+        assert!(cache.value(0, &sma, &b, 0).is_none(), "warm-up");
         assert!(
-            cache.value(&sma, &b, 4).is_some(),
+            cache.value(0, &sma, &b, 4).is_some(),
             "first valid at period-1"
         );
-        assert!(cache.value(&sma, &b, 999).is_none(), "past the end");
+        assert!(cache.value(0, &sma, &b, 999).is_none(), "past the end");
     }
 }

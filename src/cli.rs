@@ -13,6 +13,7 @@ use crate::feed::{FeedOptions, load_bars};
 use crate::metrics::Metrics;
 use crate::strategy::{SmaCross, Strategy};
 use crate::sweep::{SweepMetric, expand_params};
+use crate::universe::Panel;
 
 #[derive(Parser)]
 #[command(name = "qtfwob", version)]
@@ -154,12 +155,15 @@ impl BacktestArgs {
             bail!("no bars to backtest in {}", self.path.display());
         }
 
+        // The CLI is single-symbol today; the engine takes a panel, so wrap the one series.
+        let panel = Panel::from_series(vec![symbol.clone()], vec![bars])?;
+
         if self.sweep {
-            return self.run_sweep(&symbol, &bars, exec, &spec);
+            return self.run_sweep(&symbol, &panel, exec, &spec);
         }
 
         let mut strategy = parse_strategy(&spec)?;
-        let report = Backtest::new(self.capital, exec).run(&bars, strategy.as_mut());
+        let report = Backtest::new(self.capital, exec).run(&panel, strategy.as_mut());
         let m = &report.metrics;
         println!("symbol            {symbol}");
         println!("bars              {}", report.equity.len());
@@ -178,20 +182,14 @@ impl BacktestArgs {
             println!("wrote             {}", equity.display());
         }
         if let Some(path) = &self.report {
-            crate::report::write_chart(path, &symbol, &bars, &report)?;
+            crate::report::write_chart(path, &symbol, panel.series_of(&symbol), &report)?;
             println!("wrote             {}", path.display());
         }
         Ok(())
     }
 
     /// Runs every parameter combination in `spec` and prints a leaderboard ranked by `--metric`.
-    fn run_sweep(
-        self,
-        symbol: &str,
-        bars: &[crate::model::Bar],
-        exec: SimExecution,
-        spec: &str,
-    ) -> Result<()> {
+    fn run_sweep(self, symbol: &str, panel: &Panel, exec: SimExecution, spec: &str) -> Result<()> {
         let (name, params) = spec.split_once(':').unwrap_or((spec, ""));
         let metric = SweepMetric::parse(&self.metric)?;
         let combos = expand_params(params)?;
@@ -204,14 +202,14 @@ impl BacktestArgs {
                 format!("{name}:{}", combo.join(","))
             };
             let mut strategy = parse_strategy(&run_spec)?;
-            let report = Backtest::new(self.capital, exec).run(bars, strategy.as_mut());
+            let report = Backtest::new(self.capital, exec).run(panel, strategy.as_mut());
             rows.push((run_spec, report.metrics));
         }
         rows.sort_by(|a, b| metric.score(&b.1).total_cmp(&metric.score(&a.1)));
 
         println!(
             "{symbol}   bars {}   runs {}   ranked by {}",
-            bars.len(),
+            panel.bars(),
             rows.len(),
             self.metric
         );
@@ -247,7 +245,7 @@ fn parse_strategy(spec: &str) -> Result<Box<dyn Strategy>> {
             let [fast, slow] = nums[..] else {
                 bail!("sma-cross needs FAST,SLOW, e.g. sma-cross:20,50");
             };
-            Ok(Box::new(SmaCross::new(fast, slow)))
+            Ok(Box::new(SmaCross::new(0, fast, slow)))
         }
         other => bail!("unknown strategy {other:?}; available: sma-cross"),
     }

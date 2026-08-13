@@ -67,6 +67,7 @@ impl SimExecution {
         };
         let commission = self.commission.charge(order.qty, price);
         Fill {
+            symbol: order.symbol,
             time,
             side: order.side,
             qty: order.qty,
@@ -177,7 +178,7 @@ mod tests {
     #[test]
     fn market_fills_at_open() {
         assert_eq!(
-            step_once(Order::buy(1.0), &bar(10.0, 11.0, 9.0, 10.5))
+            step_once(Order::buy(0, 1.0), &bar(10.0, 11.0, 9.0, 10.5))
                 .unwrap()
                 .price,
             10.0
@@ -189,7 +190,7 @@ mod tests {
         // Open above the limit, low reaches it -> fill at the limit.
         assert_eq!(
             step_once(
-                Order::limit(Side::Long, 1.0, 9.5),
+                Order::limit(0, Side::Long, 1.0, 9.5),
                 &bar(10.0, 10.5, 9.0, 9.8)
             )
             .unwrap()
@@ -198,15 +199,18 @@ mod tests {
         );
         // Open already below the limit -> fill at the better open.
         assert_eq!(
-            step_once(Order::limit(Side::Long, 1.0, 9.5), &bar(9.0, 9.5, 8.5, 9.2))
-                .unwrap()
-                .price,
+            step_once(
+                Order::limit(0, Side::Long, 1.0, 9.5),
+                &bar(9.0, 9.5, 8.5, 9.2)
+            )
+            .unwrap()
+            .price,
             9.0
         );
         // Never reaches the limit -> no fill.
         assert!(
             step_once(
-                Order::limit(Side::Long, 1.0, 9.5),
+                Order::limit(0, Side::Long, 1.0, 9.5),
                 &bar(10.0, 10.5, 9.6, 10.2)
             )
             .is_none()
@@ -217,7 +221,7 @@ mod tests {
     fn sell_limit_fills_when_price_rises_to_it() {
         assert_eq!(
             step_once(
-                Order::limit(Side::Short, 1.0, 10.5),
+                Order::limit(0, Side::Short, 1.0, 10.5),
                 &bar(10.0, 11.0, 9.8, 10.2)
             )
             .unwrap()
@@ -226,7 +230,7 @@ mod tests {
         );
         assert!(
             step_once(
-                Order::limit(Side::Short, 1.0, 10.5),
+                Order::limit(0, Side::Short, 1.0, 10.5),
                 &bar(10.0, 10.3, 9.8, 10.1)
             )
             .is_none()
@@ -238,7 +242,7 @@ mod tests {
         // Intrabar: high reaches the stop -> fill at the stop.
         assert_eq!(
             step_once(
-                Order::stop(Side::Long, 1.0, 10.5),
+                Order::stop(0, Side::Long, 1.0, 10.5),
                 &bar(10.0, 11.0, 9.8, 10.7)
             )
             .unwrap()
@@ -248,7 +252,7 @@ mod tests {
         // Gap up through the stop -> fill at the worse open.
         assert_eq!(
             step_once(
-                Order::stop(Side::Long, 1.0, 10.5),
+                Order::stop(0, Side::Long, 1.0, 10.5),
                 &bar(11.0, 11.5, 10.8, 11.2)
             )
             .unwrap()
@@ -257,7 +261,7 @@ mod tests {
         );
         assert!(
             step_once(
-                Order::stop(Side::Long, 1.0, 10.5),
+                Order::stop(0, Side::Long, 1.0, 10.5),
                 &bar(10.0, 10.3, 9.8, 10.1)
             )
             .is_none()
@@ -268,7 +272,7 @@ mod tests {
     fn sell_stop_triggers_intrabar_and_on_gaps() {
         assert_eq!(
             step_once(
-                Order::stop(Side::Short, 1.0, 9.5),
+                Order::stop(0, Side::Short, 1.0, 9.5),
                 &bar(10.0, 10.2, 9.0, 9.3)
             )
             .unwrap()
@@ -277,16 +281,19 @@ mod tests {
         );
         // Gap down through the stop -> fill at the worse open.
         assert_eq!(
-            step_once(Order::stop(Side::Short, 1.0, 9.5), &bar(9.0, 9.4, 8.5, 8.8))
-                .unwrap()
-                .price,
+            step_once(
+                Order::stop(0, Side::Short, 1.0, 9.5),
+                &bar(9.0, 9.4, 8.5, 8.8)
+            )
+            .unwrap()
+            .price,
             9.0
         );
     }
 
     #[test]
     fn stop_limit_arms_then_fills_on_a_later_bar() {
-        let mut w = Working::new(Order::stop_limit(Side::Long, 1.0, 10.5, 10.55));
+        let mut w = Working::new(Order::stop_limit(0, Side::Long, 1.0, 10.5, 10.55));
         // Bar 1 gaps up through the stop (arms) but stays above the limit -> no fill yet.
         assert!(exec().step(&mut w, &bar(10.6, 11.0, 10.58, 10.9)).is_none());
         // Bar 2 trades back to the limit -> fills at the limit-or-better open.
@@ -301,7 +308,7 @@ mod tests {
 
     #[test]
     fn sell_trailing_stop_ratchets_up_then_triggers() {
-        let mut w = Working::new(Order::trailing_stop(Side::Short, 1.0, 1.0));
+        let mut w = Working::new(Order::trailing_stop(0, Side::Short, 1.0, 1.0));
         // Bar 1: trail inits at open-offset = 9.0; low 9.9 doesn't hit; ratchets to high-offset = 11.
         assert!(exec().step(&mut w, &bar(10.0, 12.0, 9.9, 11.5)).is_none());
         // Bar 2: low 11.5 doesn't hit trail 11; ratchets to high-offset = 12.
@@ -322,7 +329,7 @@ mod tests {
         // Buy stop fills at 10.5, slippage pays up 1% -> 10.605.
         let f = ex
             .step(
-                &mut Working::new(Order::stop(Side::Long, 1.0, 10.5)),
+                &mut Working::new(Order::stop(0, Side::Long, 1.0, 10.5)),
                 &bar(10.0, 11.0, 9.8, 10.7),
             )
             .unwrap();
@@ -330,7 +337,7 @@ mod tests {
         // Buy limit fills exactly at the limit — no slippage.
         let f = ex
             .step(
-                &mut Working::new(Order::limit(Side::Long, 1.0, 9.5)),
+                &mut Working::new(Order::limit(0, Side::Long, 1.0, 9.5)),
                 &bar(10.0, 10.5, 9.0, 9.8),
             )
             .unwrap();
