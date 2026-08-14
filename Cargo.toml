@@ -18,16 +18,11 @@ fwob = "1.14"
 fwob-core = "1.14"
 fwob-v2 = "1.14"
 jiff = "0.2"
-mdfwob-core = "1.11"
+mdfwob-core = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-
-# Corporate-action adjustment and bar sidecars land in mdfwob 1.12; until that is published,
-# resolve mdfwob-core from the sibling checkout. Drop this block once 1.12 is on crates.io.
-[patch.crates-io]
-mdfwob-core = { path = "../mdfwob/crates/mdfwob-core" }
 
 [dev-dependencies]
 toml = "0.8"
