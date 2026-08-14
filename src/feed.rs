@@ -122,7 +122,7 @@ fn resolve_sidecar(
     };
 
     // Stale only when a whole bucket beyond the last stored one could be formed. Extra ticks
-    // inside the final bucket make it partial, which `mdfwob refresh` re-derives anyway.
+    // inside the final bucket make it partial, which `mdfwob sync` re-derives anyway.
     let next = clock.next_bucket_start(interval, bars_last);
     if tick_last >= next {
         bail!(
