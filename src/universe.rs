@@ -65,12 +65,28 @@ impl Panel {
             }
         }
 
+        for (symbol, bars) in symbols.iter().zip(&history) {
+            if bars.is_empty() {
+                // Legitimate for a symbol that had not listed yet, but far more often a typo or a
+                // window that missed the data, so say it rather than letting it vanish.
+                tracing::warn!(
+                    symbol,
+                    "no bars in range; it can be marked but never traded"
+                );
+            }
+        }
+
         let times: Vec<u32> = history
             .iter()
             .flat_map(|bars| bars.iter().map(|bar| bar.time))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        if times.is_empty() {
+            // Every metric of an empty run is zero, which reads as a flat strategy rather than as
+            // the absent data it actually is. That is the failure mode worth refusing outright.
+            bail!("no bars in range for any symbol; check the window, interval, and symbols");
+        }
 
         // One merge pass per symbol: both sequences are ascending, so this is linear.
         let last_idx = history
@@ -238,6 +254,30 @@ mod tests {
     fn marks_line_up_with_symbol_ids() {
         let p = panel();
         assert_eq!(p.marks(1), vec![Some(11.0), Some(20.0)]);
+    }
+
+    /// Every metric of a bar-less run is zero, which reads as a flat strategy rather than as the
+    /// missing data it is. Refusing outright is the difference between an error and a wrong answer.
+    #[test]
+    fn a_panel_with_no_bars_anywhere_is_refused() {
+        let Err(error) = Panel::from_series(vec!["A".into(), "B".into()], vec![vec![], vec![]])
+        else {
+            panic!("an empty panel cannot be backtested");
+        };
+        assert!(
+            format!("{error:#}").contains("no bars in range"),
+            "{error:#}"
+        );
+
+        // One symbol with data is enough to run; the empty one is markable but never tradable.
+        let panel = Panel::from_series(
+            vec!["A".into(), "B".into()],
+            vec![vec![], vec![bar(1, 5.0)]],
+        )
+        .expect("a partly-empty panel still has a calendar");
+        assert_eq!(panel.bars(), 1);
+        assert!(panel.bar(0, 0).is_none());
+        assert!(panel.mark(0, 0).is_none());
     }
 
     #[test]

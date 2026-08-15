@@ -10,8 +10,9 @@ use crate::commission::{Commission, Slippage};
 use crate::engine::Backtest;
 use crate::execution::SimExecution;
 use crate::feed::{FeedOptions, load_bars};
+use crate::funding::{FundingSchedule, Period};
 use crate::metrics::Metrics;
-use crate::strategy::{SmaCross, Strategy};
+use crate::strategy::{BuyHold, SmaCross, Strategy};
 use crate::sweep::{SweepMetric, expand_params};
 use crate::universe::Panel;
 
@@ -41,10 +42,11 @@ impl Cli {
 #[command(override_usage = "qtfwob backtest PATH [INTERVAL] STRATEGY [OPTIONS]")]
 #[command(after_help = "Tokens (any order):
   interval:  1s 5m 1h 1d ...   (required for a tick file; ignored for a bar file)
-  strategy:  sma-cross:FAST,SLOW
+  strategy:  buy-hold | sma-cross:FAST,SLOW
 
 Options:
-  --capital N            starting cash (default 100000)
+  --capital N            lump sum on the first bar (default 100000)
+  --deposit N --every P  recurring contribution; P = weekly|monthly|quarterly|yearly
   --commission SPEC      none | per-share:X | per-trade:X | percent:X
   --slippage SPEC        none | bps:X | per-share:X
   --extended             include pre/post-market (default: regular hours only)
@@ -52,6 +54,7 @@ Options:
   --tz IANA              timezone the session is expressed in
   --adjust MODE          raw | split-only (default) | total-return
   --actions FILE.toml    corporate actions ([actions] table)
+  --from DATE --to DATE  backtest window (YYYY-MM-DD, both inclusive)
   --no-sidecar           resample from source, ignoring any .bars.fwob")]
 struct BacktestArgs {
     /// Tick or bar FWOB file.
@@ -59,9 +62,15 @@ struct BacktestArgs {
     /// An optional interval token and a required strategy token (see below).
     #[arg(value_name = "TOKEN", num_args = 0..)]
     tokens: Vec<String>,
-    /// Starting cash.
+    /// Lump sum deposited on the first bar.
     #[arg(long, default_value_t = 100_000.0)]
     capital: f64,
+    /// Recurring contribution, deposited on the first bar of every `--every` period.
+    #[arg(long, default_value_t = 0.0)]
+    deposit: f64,
+    /// How often `--deposit` lands: weekly | monthly | quarterly | yearly.
+    #[arg(long)]
+    every: Option<String>,
     /// Commission model: none | per-share:X | per-trade:X | percent:X.
     #[arg(long, default_value = "none")]
     commission: String,
@@ -104,6 +113,41 @@ struct BacktestArgs {
     /// Ignore any materialized `<symbol>.<interval>.bars.fwob` and resample from the source.
     #[arg(long)]
     no_sidecar: bool,
+    /// Start of the backtest window: `YYYY-MM-DD` (inclusive) or an RFC3339 instant.
+    #[arg(long)]
+    from: Option<String>,
+    /// End of the backtest window: `YYYY-MM-DD` (inclusive, whole day) or an RFC3339 instant.
+    #[arg(long)]
+    to: Option<String>,
+}
+
+/// Resolves `YYYY-MM-DD` or an RFC3339 instant to an epoch second.
+///
+/// A bare date is local midnight in `tz`; as an `end` it means the *whole* day, so it resolves to
+/// the last second before the next midnight. Anything else would silently drop the final session.
+fn parse_time(text: &str, tz: &str, end: bool) -> Result<u32> {
+    let seconds = if let Ok(date) = text.parse::<jiff::civil::Date>() {
+        let zoned = date
+            .in_tz(tz)
+            .with_context(|| format!("{text:?} is not a valid date in timezone {tz:?}"))?;
+        if end {
+            zoned
+                .tomorrow()
+                .context("date is at the end of the representable range")?
+                .timestamp()
+                .as_second()
+                - 1
+        } else {
+            zoned.timestamp().as_second()
+        }
+    } else {
+        text.parse::<jiff::Timestamp>()
+            .with_context(|| {
+                format!("{text:?} is neither a YYYY-MM-DD date nor an RFC3339 instant")
+            })?
+            .as_second()
+    };
+    u32::try_from(seconds).with_context(|| format!("{text:?} is outside the representable range"))
 }
 
 impl BacktestArgs {
@@ -139,16 +183,32 @@ impl BacktestArgs {
                 "no corporate actions loaded; pass --actions FILE.toml if this symbol has splits"
             );
         }
+        let start = self
+            .from
+            .as_deref()
+            .map(|text| parse_time(text, &self.tz, false))
+            .transpose()?;
+        let end = self
+            .to
+            .as_deref()
+            .map(|text| parse_time(text, &self.tz, true))
+            .transpose()?;
+        if let (Some(start), Some(end)) = (start, end)
+            && start > end
+        {
+            bail!("--from is after --to");
+        }
         let feed = FeedOptions {
             interval,
             tz: self.tz.clone(),
             hours: self.session.clone(),
             use_rth: !self.extended,
             fill: self.fill,
+            start,
+            end,
             adjust,
             actions,
             use_sidecar: !self.no_sidecar,
-            ..Default::default()
         };
         let (symbol, bars) = load_bars(&self.path, &feed)?;
         if bars.is_empty() {
@@ -157,23 +217,33 @@ impl BacktestArgs {
 
         // The CLI is single-symbol today; the engine takes a panel, so wrap the one series.
         let panel = Panel::from_series(vec![symbol.clone()], vec![bars])?;
+        let funding = self.funding(panel.times())?;
 
         if self.sweep {
-            return self.run_sweep(&symbol, &panel, exec, &spec);
+            return self.run_sweep(&symbol, &panel, exec, funding, &spec);
         }
 
         let mut strategy = parse_strategy(&spec)?;
-        let report = Backtest::new(self.capital, exec).run(&panel, strategy.as_mut());
+        let report = Backtest::funded(funding, exec).run(&panel, strategy.as_mut())?;
         let m = &report.metrics;
         println!("symbol            {symbol}");
         println!("bars              {}", report.equity.len());
         println!("trades            {}", m.num_trades);
         println!("win rate          {:.1}%", m.win_rate * 100.0);
-        println!("start equity      {:.2}", m.start_equity);
+        println!("contributed       {:.2}", m.contributed);
         println!("end equity        {:.2}", m.end_equity);
         println!("total return      {:.2}%", m.total_return * 100.0);
+        // TWR scores the strategy; IRR scores this investor's schedule. They coincide only when
+        // every dollar arrived on day one, so printing both keeps the distinction in view.
+        println!("TWR               {:.2}%", m.twr * 100.0);
+        println!("IRR (annual)      {:.2}%", m.irr * 100.0);
+        println!("CAGR              {:.2}%", m.cagr * 100.0);
         println!("max drawdown      {:.2}%", m.max_drawdown * 100.0);
-        println!("sharpe (per-bar)  {:.3}", m.sharpe);
+        println!("sharpe            {:.3}", m.sharpe);
+        println!("sortino           {:.3}", m.sortino);
+        println!("calmar            {:.3}", m.calmar);
+        println!("turnover          {:.2}x/yr", m.turnover);
+        println!("bars per year     {:.1}", m.periods_per_year);
 
         if let Some(dir) = &self.output {
             let (trades, equity) =
@@ -188,8 +258,56 @@ impl BacktestArgs {
         Ok(())
     }
 
+    /// Resolves `--capital` and `--deposit/--every` into one schedule on the panel's calendar.
+    ///
+    /// Materializing both up front and merging them means the engine sees a single flat list, and
+    /// any impossible flow is reported before the run starts rather than part-way through it.
+    fn funding(&self, times: &[u32]) -> Result<FundingSchedule> {
+        let mut flows = FundingSchedule::Lump {
+            amount: self.capital,
+        }
+        .materialize(times)?;
+
+        match (&self.every, self.deposit) {
+            (Some(token), amount) => {
+                if amount == 0.0 {
+                    bail!("--every without a non-zero --deposit contributes nothing");
+                }
+                let period = Period::parse(token).with_context(|| {
+                    format!("unknown --every {token:?}; use weekly, monthly, quarterly, or yearly")
+                })?;
+                flows.extend(
+                    FundingSchedule::Periodic {
+                        amount,
+                        period,
+                        tz: self.tz.clone(),
+                        start: None,
+                    }
+                    .materialize(times)?,
+                );
+            }
+            (None, deposit) if deposit != 0.0 => {
+                bail!("--deposit needs --every to say how often it lands");
+            }
+            (None, _) => {}
+        }
+
+        if flows.is_empty() {
+            bail!("the run has no funding; pass --capital or --deposit with --every");
+        }
+        flows.sort_by_key(|flow| flow.time);
+        Ok(FundingSchedule::Explicit { flows })
+    }
+
     /// Runs every parameter combination in `spec` and prints a leaderboard ranked by `--metric`.
-    fn run_sweep(self, symbol: &str, panel: &Panel, exec: SimExecution, spec: &str) -> Result<()> {
+    fn run_sweep(
+        self,
+        symbol: &str,
+        panel: &Panel,
+        exec: SimExecution,
+        funding: FundingSchedule,
+        spec: &str,
+    ) -> Result<()> {
         let (name, params) = spec.split_once(':').unwrap_or((spec, ""));
         let metric = SweepMetric::parse(&self.metric)?;
         let combos = expand_params(params)?;
@@ -202,7 +320,7 @@ impl BacktestArgs {
                 format!("{name}:{}", combo.join(","))
             };
             let mut strategy = parse_strategy(&run_spec)?;
-            let report = Backtest::new(self.capital, exec).run(panel, strategy.as_mut());
+            let report = Backtest::funded(funding.clone(), exec).run(panel, strategy.as_mut())?;
             rows.push((run_spec, report.metrics));
         }
         rows.sort_by(|a, b| metric.score(&b.1).total_cmp(&metric.score(&a.1)));
@@ -214,18 +332,20 @@ impl BacktestArgs {
             self.metric
         );
         println!(
-            "{:>4}  {:<22} {:>7} {:>10} {:>9} {:>8}",
-            "rank", "strategy", "trades", "return%", "maxDD%", "sharpe"
+            "{:>4}  {:<22} {:>7} {:>9} {:>8} {:>9} {:>8} {:>8}",
+            "rank", "strategy", "trades", "TWR%", "IRR%", "maxDD%", "sharpe", "calmar"
         );
         for (i, (label, m)) in rows.iter().take(self.top).enumerate() {
             println!(
-                "{:>4}  {:<22} {:>7} {:>10.2} {:>9.2} {:>8.3}",
+                "{:>4}  {:<22} {:>7} {:>9.2} {:>8.2} {:>9.2} {:>8.3} {:>8.3}",
                 i + 1,
                 label,
                 m.num_trades,
-                m.total_return * 100.0,
+                m.twr * 100.0,
+                m.irr * 100.0,
                 m.max_drawdown * 100.0,
-                m.sharpe
+                m.sharpe,
+                m.calmar
             );
         }
         Ok(())
@@ -235,6 +355,7 @@ impl BacktestArgs {
 fn parse_strategy(spec: &str) -> Result<Box<dyn Strategy>> {
     let (name, params) = spec.split_once(':').unwrap_or((spec, ""));
     match name {
+        "buy-hold" => Ok(Box::new(BuyHold::new(0))),
         "sma-cross" => {
             let nums: Vec<usize> = params
                 .split(',')
@@ -247,7 +368,7 @@ fn parse_strategy(spec: &str) -> Result<Box<dyn Strategy>> {
             };
             Ok(Box::new(SmaCross::new(0, fast, slow)))
         }
-        other => bail!("unknown strategy {other:?}; available: sma-cross"),
+        other => bail!("unknown strategy {other:?}; available: buy-hold, sma-cross"),
     }
 }
 

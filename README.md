@@ -100,16 +100,18 @@ logic cannot reach forward even by accident.
 ```text
 qtfwob backtest AAPL.fwob 1d sma-cross:20,50 --capital 100000 --commission per-share:0.005
 qtfwob backtest AAPL.fwob 5m sma-cross:10,30 --slippage bps:1 --output run/ --report run/equity.png
+qtfwob backtest MSFT.fwob 1d buy-hold --capital 0 --deposit 1000 --every monthly
 ```
 
 Positional tokens are order-independent: an interval (`1d`, `5m`, … — required for a tick file,
-ignored for a bar file) and a strategy (`sma-cross:FAST,SLOW`). A tick file is resampled to the
-interval; a bar file is used as-is.
+ignored for a bar file) and a strategy (`buy-hold` or `sma-cross:FAST,SLOW`). A tick file is
+resampled to the interval; a bar file is used as-is.
 
 Options:
 
 ```text
---capital N            starting cash (default 100000)
+--capital N            lump sum on the first bar (default 100000)
+--deposit N --every P  recurring contribution; P = weekly|monthly|quarterly|yearly
 --commission SPEC      none | per-share:X | per-trade:X | percent:X
 --slippage SPEC        none | bps:X | per-share:X
 --output DIR           write <symbol>.trades.fwob and <symbol>.equity.fwob
@@ -119,8 +121,38 @@ Options:
 --tz IANA              timezone the session is expressed in
 --adjust MODE          raw | split-only (default) | total-return
 --actions FILE.toml    corporate actions ([actions] table)
+--from DATE --to DATE  backtest window (YYYY-MM-DD, both inclusive)
 --no-sidecar           resample from source, ignoring any .bars.fwob
 ```
+
+## Funding: when the money arrives
+
+`--capital` is one lump on day one. `--deposit N --every P` adds a recurring contribution, landing
+on the **first bar at or after** each period boundary — so a monthly salary lands on the first
+trading day of the month, never on a weekend. The two combine.
+
+This is not a cosmetic option. The same rule, the same data, funded two ways:
+
+```text
+MSFT buy-hold, 2016-08-08 .. 2026-08-06     lump 100K      1000/month
+contributed                                   100,000         121,000
+end equity                                    859,395         369,591
+TWR   (scores the strategy)                    759.40%        764.15%
+IRR   (scores the investor)                     24.00%         21.21%
+max drawdown                                    37.55%         37.55%
+```
+
+TWR barely moves, because it is the same strategy on the same market. IRR moves a lot, because the
+salaried investor bought in at an average price nothing like the first day's. **Rank strategies on
+TWR; describe an outcome with IRR** — selecting on IRR fits the contribution dates as much as the
+strategy, and a rule that happens to buy just before payday will look brilliant.
+
+Drawdown, Sharpe and Sortino are measured on the TWR index rather than raw equity for the same
+reason: a deposit lifts equity without being a gain, and would otherwise read as recovery from a
+drawdown that never happened. Note above that both runs report the same 37.55%.
+
+A withdrawal larger than the cash on hand is capped rather than borrowed, and the equity curve
+records what actually moved — so the metrics always reconcile with the account.
 
 ## Sessions, splits, and sidecars
 
@@ -154,7 +186,9 @@ a metric — the same idea as a hyperparameter grid search:
 qtfwob backtest AAPL.fwob 1d sma-cross:{10,20,50},{100,200} --sweep --metric sharpe --top 10
 ```
 
-`--metric` is `sharpe` (default), `return`, or `drawdown`. Ranking by Sharpe (risk-adjusted return)
+`--metric` is `sharpe` (default), `sortino`, `calmar`, `twr`, `irr`, `return`, or `drawdown`.
+Prefer `twr` over `irr` when comparing strategies — see Funding above. Ranking by Sharpe
+(risk-adjusted return)
 rather than raw return favors settings that make money smoothly instead of the most reckless ones.
 A broad plateau of good neighboring results is a better sign than a single lucky spike, which is
 usually overfit.
@@ -166,7 +200,7 @@ inspectable with the `fwob` CLI and re-analyzable with `mdfwob`:
 
 ```text
 run/AAPL.trades.fwob   exit_time, entry_time, side, qty, entry_price, exit_price, commission, pnl, return_pct
-run/AAPL.equity.fwob   time, equity, cash, position
+run/AAPL.equity.fwob   time, equity, cash, position, flow
 
 fwob cat run/AAPL.trades.fwob md      # the trade blotter, human-readable
 fwob inspect run/AAPL.equity.fwob     # schema + page layout
@@ -177,14 +211,23 @@ reusing mdfwob's plotting.
 
 ## Metrics
 
-Each run reports total return, max drawdown, per-bar Sharpe (mean ÷ stdev of bar returns), win rate,
-and trade count. Annualized Sharpe / Calmar and multi-symbol portfolios are on the roadmap.
+Each run reports contributed capital, end equity, total return, TWR, IRR, CAGR, max drawdown,
+annualized Sharpe / Sortino / Calmar, turnover, win rate, and trade count.
+
+Annualization is measured from the equity curve's **own timestamps** — `(n-1)` steps across the
+actual span — not from the interval token. A `1d` series is ~252 bars a year, not 365; taking the
+count from the token would overstate the sample size by 45% and inflate every Sharpe by ~19%.
+
+`IRR` and `CAGR` differ by a hair even for a lump sum (24.00% vs 24.02% over a decade). That is
+deliberate: XIRR is quoted on the market's `/365` day count so it matches a broker statement and
+Excel, while CAGR uses the calendar year of 365.2425 days.
 
 ## Library
 
-The engine is a library first; the CLI is a thin shell. `Backtest::new(capital, exec).run(&bars,
-&mut strategy)` returns a `BacktestReport { equity, trades, metrics }`. See the modules `model`,
-`strategy`, `execution`, `portfolio`, `engine`, `metrics`, `feed`, `persist`, `report`, `sweep`.
+The engine is a library first; the CLI is a thin shell. `Backtest::new(capital, exec).run(&panel,
+&mut strategy)` returns `Result<BacktestReport { equity, trades, metrics }>`; `Backtest::funded`
+takes a `FundingSchedule` instead of a lump. See the modules `model`, `strategy`, `execution`,
+`portfolio`, `engine`, `funding`, `metrics`, `feed`, `universe`, `persist`, `report`, `sweep`.
 
 ## Install
 
@@ -211,9 +254,10 @@ git config core.hooksPath .githooks
 
 ## Roadmap
 
-Live broker / real-time portfolio (behind the `Account` / `ExecutionModel` traits), multi-symbol
-portfolios, borrow / financing costs, latency models, annualized risk metrics, walk-forward
-optimization, and scripting-based strategies.
+Target-weight strategies with a banded rebalancer, a signal layer with information-coefficient and
+decay studies, experiment config-as-data with a run registry, walk-forward validation with trial
+counting and deflated Sharpe, parallel sweeps. Then: live broker / real-time portfolio (behind the
+`Account` / `ExecutionModel` traits), borrow / financing costs, latency models.
 
 ## Release
 

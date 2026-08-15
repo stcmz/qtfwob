@@ -9,6 +9,13 @@ use crate::metrics::Metrics;
 #[derive(Debug, Clone, Copy)]
 pub enum SweepMetric {
     Sharpe,
+    Sortino,
+    Calmar,
+    /// Time-weighted return — the right default for *comparing* strategies.
+    Twr,
+    /// Money-weighted return. Ranking by this rewards a rule for happening to buy near a
+    /// contribution date, so it is offered but is not the default.
+    Irr,
     Return,
     Drawdown,
 }
@@ -17,9 +24,15 @@ impl SweepMetric {
     pub fn parse(name: &str) -> Result<Self> {
         Ok(match name {
             "sharpe" => Self::Sharpe,
+            "sortino" => Self::Sortino,
+            "calmar" => Self::Calmar,
+            "twr" => Self::Twr,
+            "irr" => Self::Irr,
             "return" => Self::Return,
             "drawdown" => Self::Drawdown,
-            other => bail!("unknown metric {other:?}; use sharpe | return | drawdown"),
+            other => bail!(
+                "unknown metric {other:?}; use sharpe | sortino | calmar | twr | irr | return | drawdown"
+            ),
         })
     }
 
@@ -27,6 +40,10 @@ impl SweepMetric {
     pub fn score(self, metrics: &Metrics) -> f64 {
         match self {
             Self::Sharpe => metrics.sharpe,
+            Self::Sortino => metrics.sortino,
+            Self::Calmar => metrics.calmar,
+            Self::Twr => metrics.twr,
+            Self::Irr => metrics.irr,
             Self::Return => metrics.total_return,
             Self::Drawdown => -metrics.max_drawdown,
         }

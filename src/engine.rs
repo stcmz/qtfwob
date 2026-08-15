@@ -1,32 +1,53 @@
 //! The deterministic backtest event loop.
 //!
-//! For each timestamp on the panel's union calendar: (1) fill orders resting from the previous bar
-//! against this one, (2) mark equity, (3) after warm-up, let the strategy decide — its new orders
-//! rest for the next bar. Decisions therefore see data only through the current bar; fills land on
-//! the next. That ordering is what makes look-ahead structurally impossible rather than merely
-//! discouraged, so it is preserved exactly as symbols are added.
+//! For each timestamp on the panel's union calendar: (0) land any investor cash due, (1) fill
+//! orders resting from the previous bar against this one, (2) mark equity, (3) after warm-up, let
+//! the strategy decide — its new orders rest for the next bar. Decisions therefore see data only
+//! through the current bar; fills land on the next. That ordering is what makes look-ahead
+//! structurally impossible rather than merely discouraged, so it is preserved exactly as symbols
+//! and funding are added.
+//!
+//! Cash arriving *before* the bar is marked is deliberate: it makes the invested base over the step
+//! exactly `previous equity + this bar's flow`, which is what lets [`crate::metrics`] strip
+//! contributions out of the return series exactly rather than approximately.
+
+use anyhow::Result;
 
 use crate::execution::{ExecutionModel, SimExecution, Working};
 use crate::features::FeatureCache;
+use crate::funding::FundingSchedule;
 use crate::metrics::{BacktestReport, EquityPoint, compute_metrics};
 use crate::portfolio::{Account, Portfolio};
 use crate::strategy::{Ctx, Strategy};
 use crate::universe::Panel;
 
-/// A configured backtest: starting capital and the execution/cost model.
+/// A configured backtest: where the cash comes from, and the execution/cost model.
 pub struct Backtest {
-    capital: f64,
+    funding: FundingSchedule,
     exec: SimExecution,
 }
 
 impl Backtest {
+    /// A run funded by a single lump on the first bar — the common case.
     pub fn new(capital: f64, exec: SimExecution) -> Self {
-        Self { capital, exec }
+        Self::funded(FundingSchedule::Lump { amount: capital }, exec)
+    }
+
+    /// A run funded by an arbitrary schedule.
+    pub fn funded(funding: FundingSchedule, exec: SimExecution) -> Self {
+        Self { funding, exec }
     }
 
     /// Runs `strategy` over `panel` and returns the equity curve, trades, and metrics.
-    pub fn run(&self, panel: &Panel, strategy: &mut dyn Strategy) -> BacktestReport {
-        let mut portfolio = Portfolio::new(self.capital, panel.len());
+    ///
+    /// Fails only if the funding schedule cannot be resolved against the panel's calendar — which
+    /// is checked up front, so a run either starts fully funded or does not start.
+    pub fn run(&self, panel: &Panel, strategy: &mut dyn Strategy) -> Result<BacktestReport> {
+        let flows = self.funding.materialize(panel.times())?;
+        let mut flow_cursor = 0usize;
+
+        // Contributions are booked by the schedule, so the account opens empty.
+        let mut portfolio = Portfolio::new(0.0, panel.len());
         let mut resting: Vec<Working> = Vec::new();
         let mut equity: Vec<EquityPoint> = Vec::with_capacity(panel.bars());
         let warmup = strategy.warmup();
@@ -35,6 +56,37 @@ impl Backtest {
         let feats = FeatureCache::new();
 
         for t in 0..panel.bars() {
+            let time = panel.times()[t];
+
+            // 0) Investor cash lands before anything can trade against it.
+            //    `<=` rather than `==`: materializing already snapped every flow onto a real bar,
+            //    so equality is what actually happens — but were a flow ever to land between bars,
+            //    this books it at the next one instead of parking it forever behind the cursor and
+            //    silently losing every contribution after it.
+            let mut flow = 0.0;
+            while flow_cursor < flows.len() && flows[flow_cursor].time <= time {
+                let amount = flows[flow_cursor].amount;
+                if amount >= 0.0 {
+                    portfolio.deposit(amount);
+                    flow += amount;
+                } else {
+                    // A withdrawal is capped at the cash on hand: the alternative is an implicit,
+                    // interest-free margin loan that would flatter every result after it. Record
+                    // what actually moved, so the metrics reconcile with the account.
+                    let taken = portfolio.withdraw(-amount);
+                    if taken < -amount - 1e-9 {
+                        tracing::warn!(
+                            requested = -amount,
+                            taken,
+                            time,
+                            "withdrawal exceeded available cash and was capped"
+                        );
+                    }
+                    flow -= taken;
+                }
+                flow_cursor += 1;
+            }
+
             // 1) Step orders resting from the previous bar; carry unfilled ones forward.
             //    A symbol with no bar at `t` simply has no price to fill against, so its orders
             //    wait rather than filling at a stale one.
@@ -57,10 +109,11 @@ impl Backtest {
             // 2) Mark equity on the last known price of every symbol.
             let marks = panel.marks(t);
             equity.push(EquityPoint {
-                time: panel.times()[t],
+                time,
                 equity: portfolio.equity(&marks),
                 cash: portfolio.cash(),
                 position: portfolio.net_qty(),
+                flow,
             });
 
             // 3) After warm-up, the strategy decides; new orders rest for the next bar.
@@ -70,12 +123,12 @@ impl Backtest {
             }
         }
 
-        let metrics = compute_metrics(&equity, portfolio.trades(), self.capital);
-        BacktestReport {
+        let metrics = compute_metrics(&equity, portfolio.trades(), portfolio.traded_notional());
+        Ok(BacktestReport {
             equity,
             trades: portfolio.trades().to_vec(),
             metrics,
-        }
+        })
     }
 }
 
@@ -118,7 +171,9 @@ mod tests {
             12.0, 10.0,
         ]);
         let exec = SimExecution::new(Commission::PerShare(0.01), Slippage::None);
-        let report = Backtest::new(10_000.0, exec).run(&panel, &mut SmaCross::new(0, 2, 3));
+        let report = Backtest::new(10_000.0, exec)
+            .run(&panel, &mut SmaCross::new(0, 2, 3))
+            .unwrap();
 
         assert_eq!(report.equity.len(), panel.bars());
         assert!(report.metrics.num_trades >= 1, "expected a round trip");
@@ -134,8 +189,12 @@ mod tests {
             .collect();
         let panel = single(&prices);
         let exec = SimExecution::new(Commission::None, Slippage::Bps(1.0));
-        let a = Backtest::new(50_000.0, exec).run(&panel, &mut SmaCross::new(0, 3, 8));
-        let b = Backtest::new(50_000.0, exec).run(&panel, &mut SmaCross::new(0, 3, 8));
+        let a = Backtest::new(50_000.0, exec)
+            .run(&panel, &mut SmaCross::new(0, 3, 8))
+            .unwrap();
+        let b = Backtest::new(50_000.0, exec)
+            .run(&panel, &mut SmaCross::new(0, 3, 8))
+            .unwrap();
         assert_eq!(a.metrics.num_trades, b.metrics.num_trades);
         assert_eq!(
             a.metrics.end_equity.to_bits(),
@@ -172,7 +231,9 @@ mod tests {
         }
 
         let exec = SimExecution::new(Commission::None, Slippage::None);
-        let report = Backtest::new(1_000.0, exec).run(&panel, &mut BuyAOnce(false));
+        let report = Backtest::new(1_000.0, exec)
+            .run(&panel, &mut BuyAOnce(false))
+            .unwrap();
 
         // Filled on day 2 at A's open of 10: cash 990, position worth 10.
         assert!((report.equity[1].equity - 1_000.0).abs() < 1e-9);
@@ -181,6 +242,165 @@ mod tests {
             (report.equity[2].equity - 1_000.0).abs() < 1e-9,
             "equity on the gap day was {}",
             report.equity[2].equity
+        );
+    }
+
+    // --- funding -------------------------------------------------------------------------------
+
+    use crate::funding::{CashFlow, FundingSchedule, Period};
+    use crate::model::Order;
+
+    /// Trades nothing, so the equity curve is the funding schedule and nothing else.
+    struct Idle;
+    impl Strategy for Idle {
+        fn on_bar(&mut self, _ctx: &Ctx<'_>) -> Vec<Order> {
+            vec![]
+        }
+    }
+
+    fn free() -> SimExecution {
+        SimExecution::new(Commission::None, Slippage::None)
+    }
+
+    /// Epoch seconds for local midnight in New York, where a daily bar starts.
+    fn day(y: i16, m: i8, d: i8) -> u32 {
+        jiff::civil::date(y, m, d)
+            .in_tz("America/New_York")
+            .unwrap()
+            .timestamp()
+            .as_second() as u32
+    }
+
+    #[test]
+    fn scheduled_deposits_land_on_their_bars_and_accumulate() {
+        let panel = Panel::from_series(
+            vec!["A".into()],
+            vec![vec![bar(1, 10.0), bar(2, 10.0), bar(3, 10.0)]],
+        )
+        .unwrap();
+        let funding = FundingSchedule::Explicit {
+            flows: vec![
+                CashFlow {
+                    time: 1,
+                    amount: 100.0,
+                },
+                CashFlow {
+                    time: 3,
+                    amount: 100.0,
+                },
+            ],
+        };
+        let report = Backtest::funded(funding, free())
+            .run(&panel, &mut Idle)
+            .unwrap();
+
+        let flows: Vec<f64> = report.equity.iter().map(|p| p.flow).collect();
+        assert_eq!(flows, vec![100.0, 0.0, 100.0]);
+        assert_eq!(report.equity[1].equity, 100.0, "nothing arrived on bar 2");
+        assert_eq!(report.metrics.contributed, 200.0);
+        assert_eq!(report.metrics.end_equity, 200.0);
+        assert_eq!(report.metrics.twr, 0.0, "untraded cash earns nothing");
+    }
+
+    /// Cash must be spendable on the bar it lands, which means the deposit has to happen before the
+    /// strategy is asked to decide — not after.
+    #[test]
+    fn a_deposit_is_visible_to_the_strategy_on_the_bar_it_arrives() {
+        struct Watch(Vec<f64>);
+        impl Strategy for Watch {
+            fn on_bar(&mut self, ctx: &Ctx<'_>) -> Vec<Order> {
+                self.0.push(ctx.cash());
+                vec![]
+            }
+        }
+
+        let panel =
+            Panel::from_series(vec!["A".into()], vec![vec![bar(1, 10.0), bar(2, 10.0)]]).unwrap();
+        let funding = FundingSchedule::Explicit {
+            flows: vec![
+                CashFlow {
+                    time: 1,
+                    amount: 50.0,
+                },
+                CashFlow {
+                    time: 2,
+                    amount: 25.0,
+                },
+            ],
+        };
+        let mut watch = Watch(Vec::new());
+        Backtest::funded(funding, free())
+            .run(&panel, &mut watch)
+            .unwrap();
+        assert_eq!(watch.0, vec![50.0, 75.0]);
+    }
+
+    /// Overdrawing would be an interest-free margin loan that flatters everything after it.
+    #[test]
+    fn a_withdrawal_is_capped_at_the_cash_on_hand() {
+        let panel =
+            Panel::from_series(vec!["A".into()], vec![vec![bar(1, 10.0), bar(2, 10.0)]]).unwrap();
+        let funding = FundingSchedule::Explicit {
+            flows: vec![
+                CashFlow {
+                    time: 1,
+                    amount: 100.0,
+                },
+                CashFlow {
+                    time: 2,
+                    amount: -500.0,
+                },
+            ],
+        };
+        let report = Backtest::funded(funding, free())
+            .run(&panel, &mut Idle)
+            .unwrap();
+
+        // The curve records what actually moved, so it still reconciles with the account.
+        assert_eq!(report.equity[1].flow, -100.0, "only 100 was there to take");
+        assert_eq!(report.equity[1].equity, 0.0);
+        assert_eq!(report.metrics.contributed, 0.0);
+    }
+
+    #[test]
+    fn a_monthly_salary_funds_every_month_of_the_run() {
+        let times = [
+            day(2024, 1, 2),
+            day(2024, 1, 31),
+            day(2024, 2, 1),
+            day(2024, 3, 1),
+        ];
+        let bars = times.iter().map(|&t| bar(t, 10.0)).collect();
+        let panel = Panel::from_series(vec!["A".into()], vec![bars]).unwrap();
+        let funding = FundingSchedule::Periodic {
+            amount: 1_000.0,
+            period: Period::Month,
+            tz: "America/New_York".into(),
+            start: None,
+        };
+        let report = Backtest::funded(funding, free())
+            .run(&panel, &mut Idle)
+            .unwrap();
+
+        let flows: Vec<f64> = report.equity.iter().map(|p| p.flow).collect();
+        assert_eq!(flows, vec![1_000.0, 0.0, 1_000.0, 1_000.0]);
+        assert_eq!(report.metrics.contributed, 3_000.0);
+    }
+
+    /// A schedule that cannot be honoured stops the run rather than quietly funding less.
+    #[test]
+    fn a_flow_that_falls_outside_the_calendar_fails_the_run() {
+        let panel = Panel::from_series(vec!["A".into()], vec![vec![bar(1, 10.0)]]).unwrap();
+        let funding = FundingSchedule::Explicit {
+            flows: vec![CashFlow {
+                time: 99,
+                amount: 1.0,
+            }],
+        };
+        assert!(
+            Backtest::funded(funding, free())
+                .run(&panel, &mut Idle)
+                .is_err()
         );
     }
 }

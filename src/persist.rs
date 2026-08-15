@@ -57,6 +57,10 @@ pub fn trade_schema() -> Schema {
 }
 
 /// Schema for `<symbol>.equity.fwob`, keyed on `time`.
+///
+/// `flow` is carried alongside equity because without it the curve cannot be re-analysed: there is
+/// no way to tell a deposit from a gain after the fact, so TWR, IRR and drawdown would all be
+/// unrecoverable from the artifact.
 pub fn equity_schema() -> Schema {
     Schema::new(
         "Equity",
@@ -65,6 +69,7 @@ pub fn equity_schema() -> Schema {
             i64_fixed("equity", 4),
             i64_fixed("cash", 12),
             i64_fixed("position", 20),
+            i64_fixed("flow", 28),
         ],
         0,
     )
@@ -88,6 +93,7 @@ fn encode_equity(point: &EquityPoint, out: &mut Vec<u8>) {
     out.extend_from_slice(&fx(point.equity).to_le_bytes());
     out.extend_from_slice(&fx(point.cash).to_le_bytes());
     out.extend_from_slice(&fx(point.position).to_le_bytes());
+    out.extend_from_slice(&fx(point.flow).to_le_bytes());
 }
 
 fn write_file(path: &Path, schema: Schema, title: &str, frames: &[u8]) -> Result<()> {
@@ -135,7 +141,7 @@ mod tests {
     #[test]
     fn schemas_are_contiguous() {
         assert_eq!(trade_schema().frame_len, 56);
-        assert_eq!(equity_schema().frame_len, 28);
+        assert_eq!(equity_schema().frame_len, 36);
     }
 
     #[test]
@@ -159,12 +165,14 @@ mod tests {
                 equity: 10_000.0,
                 cash: 10_000.0,
                 position: 0.0,
+                flow: 10_000.0,
             },
             EquityPoint {
                 time: 200,
                 equity: 10_099.9,
                 cash: 10_099.9,
                 position: 0.0,
+                flow: 0.0,
             },
         ];
         let (tp, ep) = write_artifacts(&dir, "AAPL", &trades, &equity).unwrap();
