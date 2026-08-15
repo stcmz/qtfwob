@@ -18,7 +18,7 @@ fwob = "1.14"
 fwob-core = "1.14"
 fwob-v2 = "1.14"
 jiff = "0.2"
-mdfwob-core = "1.12"
+mdfwob-core = "1.13"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 tracing = "0.1"
@@ -26,7 +26,3 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 [dev-dependencies]
 toml = "0.8"
-
-# `analysis::feed` lands in mdfwob 1.13; resolve from the sibling checkout until it publishes.
-[patch.crates-io]
-mdfwob-core = { path = "../mdfwob/crates/mdfwob-core" }
