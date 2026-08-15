@@ -113,7 +113,9 @@ Options:
 --capital N            lump sum on the first bar (default 100000)
 --deposit N --every P  recurring contribution; P = weekly|monthly|quarterly|yearly
 --commission SPEC      none | per-share:X | per-trade:X | percent:X
+                       bounded:PER_SHARE,MIN,MAX_PCT
 --slippage SPEC        none | bps:X | per-share:X
+--fractional           allow fractional shares (default: whole shares)
 --output DIR           write <symbol>.trades.fwob and <symbol>.equity.fwob
 --report FILE.png      write an equity + drawdown chart over the price candles
 --extended             include pre/post-market (default: regular hours only)
@@ -124,6 +126,32 @@ Options:
 --from DATE --to DATE  backtest window (YYYY-MM-DD, both inclusive)
 --no-sidecar           resample from source, ignoring any .bars.fwob
 ```
+
+## Sizing: whole shares, and who decides the quantity
+
+Positions are **whole shares by default**, because that is what a venue trades; `--fractional`
+opts into the slivers a retail broker will sell you. Rounding is always toward zero, so a target is
+never overshot and a buy can never overdraw.
+
+An order sized from the current bar's close fills at the *next* bar's open, so its cash cost is an
+estimate. Two order sizes let the engine settle that at the fill instead:
+
+```rust
+Order::buy_notional(sym, ctx.cash())   // "spend $X"        — direction fixed by the strategy
+Order::target_value(sym, 0.25 * eq)    // "own $X of it"    — direction derived at the fill
+```
+
+Use `buy_notional` to deploy cash and `target_value` to rebalance. They are not interchangeable: a
+value target is computed a bar before it fills, so an overnight gap up leaves the position already
+*above* the stale target and the order reverses into a sell. That is the point of a rebalance and a
+disaster for a hold — buy-and-hold expressed as `target_value(equity)` liquidates every overnight
+gain and buys it back.
+
+`--commission bounded:PER_SHARE,MIN,MAX_PCT` models a real broker schedule: a per-share rate with a
+per-order floor and a cap as a fraction of trade value. The floor is the part that matters — a flat
+per-share rate charges a 10-share trade almost nothing, while a 35-cent minimum makes that trade
+cost 10x the headline rate per share. A strategy that trades small and often looks profitable
+without it.
 
 ## Funding: when the money arrives
 

@@ -13,7 +13,7 @@
 
 use anyhow::Result;
 
-use crate::execution::{ExecutionModel, SimExecution, Working};
+use crate::execution::{AccountView, ExecutionModel, SimExecution, Step, Working};
 use crate::features::FeatureCache;
 use crate::funding::FundingSchedule;
 use crate::metrics::{BacktestReport, EquityPoint, compute_metrics};
@@ -92,16 +92,24 @@ impl Backtest {
             //    wait rather than filling at a stale one.
             let mut carry = Vec::new();
             for mut working in resting.drain(..) {
-                let Some(bar) = panel.bar(working.order.symbol, t) else {
+                let symbol = working.order.symbol;
+                let Some(bar) = panel.bar(symbol, t) else {
                     carry.push(working);
                     continue;
                 };
-                match self.exec.step(&mut working, bar) {
-                    Some(fill) => {
+                // Read the account fresh per order: an order sized against the position must see
+                // fills that landed earlier on this same bar, not the state before them.
+                let account = AccountView {
+                    position: portfolio.position(symbol),
+                    cash: portfolio.cash(),
+                };
+                match self.exec.step(&mut working, bar, account) {
+                    Step::Filled(fill) => {
                         portfolio.apply(&fill);
                         strategy.on_fill(&fill);
                     }
-                    None => carry.push(working),
+                    Step::Working => carry.push(working),
+                    Step::Done => {}
                 }
             }
             resting = carry;

@@ -8,7 +8,7 @@ use mdfwob_core::analysis::{ActionTable, AdjustmentMode, Interval, load_actions}
 
 use crate::commission::{Commission, Slippage};
 use crate::engine::Backtest;
-use crate::execution::SimExecution;
+use crate::execution::{Lot, SimExecution};
 use crate::feed::{FeedOptions, load_bars};
 use crate::funding::{FundingSchedule, Period};
 use crate::metrics::Metrics;
@@ -48,7 +48,9 @@ Options:
   --capital N            lump sum on the first bar (default 100000)
   --deposit N --every P  recurring contribution; P = weekly|monthly|quarterly|yearly
   --commission SPEC      none | per-share:X | per-trade:X | percent:X
+                         bounded:PER_SHARE,MIN,MAX_PCT  (a real broker schedule)
   --slippage SPEC        none | bps:X | per-share:X
+  --fractional           allow fractional shares (default: whole shares)
   --extended             include pre/post-market (default: regular hours only)
   --session HH:MM-HH:MM  override the session window
   --tz IANA              timezone the session is expressed in
@@ -113,6 +115,9 @@ struct BacktestArgs {
     /// Ignore any materialized `<symbol>.<interval>.bars.fwob` and resample from the source.
     #[arg(long)]
     no_sidecar: bool,
+    /// Allow fractional shares (default: whole shares, as a venue actually trades).
+    #[arg(long)]
+    fractional: bool,
     /// Start of the backtest window: `YYYY-MM-DD` (inclusive) or an RFC3339 instant.
     #[arg(long)]
     from: Option<String>,
@@ -165,7 +170,12 @@ impl BacktestArgs {
         let exec = SimExecution::new(
             parse_commission(&self.commission)?,
             parse_slippage(&self.slippage)?,
-        );
+        )
+        .with_lot(if self.fractional {
+            Lot::Fractional
+        } else {
+            Lot::default()
+        });
 
         let adjust = AdjustmentMode::from_token(&self.adjust).with_context(|| {
             format!(
@@ -379,7 +389,26 @@ fn parse_commission(spec: &str) -> Result<Commission> {
         "per-share" => Commission::PerShare(value.parse().context("per-share value")?),
         "per-trade" => Commission::PerTrade(value.parse().context("per-trade value")?),
         "percent" => Commission::Percent(value.parse().context("percent value")?),
-        other => bail!("unknown commission {other:?}; use none|per-share:X|per-trade:X|percent:X"),
+        "bounded" => {
+            let nums: Vec<f64> = value
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::parse)
+                .collect::<Result<_, _>>()
+                .context("bounded takes PER_SHARE,MIN,MAX_PCT, e.g. bounded:0.005,1.00,0.01")?;
+            let [per_share, min, max_pct] = nums[..] else {
+                bail!("bounded needs PER_SHARE,MIN,MAX_PCT, e.g. bounded:0.005,1.00,0.01");
+            };
+            Commission::Bounded {
+                per_share,
+                min,
+                max_pct,
+            }
+        }
+        other => bail!(
+            "unknown commission {other:?}; use none | per-share:X | per-trade:X | percent:X | \
+             bounded:PER_SHARE,MIN,MAX_PCT"
+        ),
     })
 }
 

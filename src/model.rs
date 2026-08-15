@@ -36,24 +36,64 @@ pub enum OrderKind {
     TrailingStop { offset: f64 },
 }
 
-/// An order submitted by a strategy. `qty` is always positive; `side` gives direction.
+/// How an order's quantity is decided.
+///
+/// The distinction is *when* the number of shares is known. `Shares` is fixed when the strategy
+/// writes the order, off the current bar's close — but the order fills at the next bar's open, so
+/// a gap makes the cash it consumes an estimate. `TargetValue` defers both the direction and the
+/// quantity to the fill itself, which is the only way to spend an exact amount of cash.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Size {
+    /// Exactly this many shares, in `side`'s direction.
+    Shares { side: Side, qty: f64 },
+    /// Trade this much *cash value* in `side`'s direction, sized at the fill price.
+    ///
+    /// "Spend $X", not "end up owning $X". The direction is fixed by the strategy, so this can
+    /// never reverse into a trade it did not intend.
+    Notional { side: Side, value: f64 },
+    /// Trade whatever it takes to leave the position worth this much (signed; negative targets a
+    /// short). Resolved against the actual fill price.
+    ///
+    /// The target is computed a bar before it is filled, so the position's value has moved in the
+    /// meantime — which means **the direction can flip**. Targeting "everything I have" and then
+    /// gapping up resolves to a sell, because the position already exceeds the stale target. That
+    /// is correct for a periodic rebalance, where the drift being corrected is the point, and
+    /// wrong for deploying cash. Use [`Size::Notional`] for the latter.
+    TargetValue(f64),
+}
+
+impl Size {
+    /// The direction, when it is known before the fill.
+    ///
+    /// `None` for a value target, whose sign depends on the position it lands against — which is
+    /// why a value target is only ever a market order.
+    pub fn side(self) -> Option<Side> {
+        match self {
+            Self::Shares { side, .. } | Self::Notional { side, .. } => Some(side),
+            Self::TargetValue(_) => None,
+        }
+    }
+}
+
+/// An order submitted by a strategy.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Order {
     /// Which symbol this order is for, as an index into the panel.
     pub symbol: SymbolId,
-    pub side: Side,
-    pub qty: f64,
+    pub size: Size,
     pub kind: OrderKind,
 }
 
 impl Order {
-    pub fn market(symbol: SymbolId, side: Side, qty: f64) -> Self {
+    fn shares(symbol: SymbolId, side: Side, qty: f64, kind: OrderKind) -> Self {
         Self {
             symbol,
-            side,
-            qty,
-            kind: OrderKind::Market,
+            size: Size::Shares { side, qty },
+            kind,
         }
+    }
+    pub fn market(symbol: SymbolId, side: Side, qty: f64) -> Self {
+        Self::shares(symbol, side, qty, OrderKind::Market)
     }
     pub fn buy(symbol: SymbolId, qty: f64) -> Self {
         Self::market(symbol, Side::Long, qty)
@@ -61,37 +101,50 @@ impl Order {
     pub fn sell(symbol: SymbolId, qty: f64) -> Self {
         Self::market(symbol, Side::Short, qty)
     }
-    pub fn limit(symbol: SymbolId, side: Side, qty: f64, limit: f64) -> Self {
+
+    /// Spend `value` of cash buying this symbol, sized by the engine at the fill price.
+    ///
+    /// The engine caps it at the cash actually available, so "buy everything I have" is safe to
+    /// write literally and needs no safety margin against an overnight gap.
+    pub fn buy_notional(symbol: SymbolId, value: f64) -> Self {
+        Self::notional(symbol, Side::Long, value)
+    }
+    /// Sell `value` worth of this symbol, sized by the engine at the fill price.
+    pub fn sell_notional(symbol: SymbolId, value: f64) -> Self {
+        Self::notional(symbol, Side::Short, value)
+    }
+    pub fn notional(symbol: SymbolId, side: Side, value: f64) -> Self {
         Self {
             symbol,
-            side,
-            qty,
-            kind: OrderKind::Limit { limit },
+            size: Size::Notional { side, value },
+            kind: OrderKind::Market,
         }
+    }
+
+    /// Trade into a position worth `value`, sized by the engine at the fill price.
+    ///
+    /// Always a market order: a trigger kind needs a direction to test the bar against, and this
+    /// order's direction is not known until it meets the position. Keeping that combination
+    /// unconstructable is why the trigger paths can assume a side exists.
+    pub fn target_value(symbol: SymbolId, value: f64) -> Self {
+        Self {
+            symbol,
+            size: Size::TargetValue(value),
+            kind: OrderKind::Market,
+        }
+    }
+
+    pub fn limit(symbol: SymbolId, side: Side, qty: f64, limit: f64) -> Self {
+        Self::shares(symbol, side, qty, OrderKind::Limit { limit })
     }
     pub fn stop(symbol: SymbolId, side: Side, qty: f64, stop: f64) -> Self {
-        Self {
-            symbol,
-            side,
-            qty,
-            kind: OrderKind::Stop { stop },
-        }
+        Self::shares(symbol, side, qty, OrderKind::Stop { stop })
     }
     pub fn stop_limit(symbol: SymbolId, side: Side, qty: f64, stop: f64, limit: f64) -> Self {
-        Self {
-            symbol,
-            side,
-            qty,
-            kind: OrderKind::StopLimit { stop, limit },
-        }
+        Self::shares(symbol, side, qty, OrderKind::StopLimit { stop, limit })
     }
     pub fn trailing_stop(symbol: SymbolId, side: Side, qty: f64, offset: f64) -> Self {
-        Self {
-            symbol,
-            side,
-            qty,
-            kind: OrderKind::TrailingStop { offset },
-        }
+        Self::shares(symbol, side, qty, OrderKind::TrailingStop { offset })
     }
 }
 

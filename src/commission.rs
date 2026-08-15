@@ -14,6 +14,19 @@ pub enum Commission {
     PerTrade(f64),
     /// Fraction of notional (e.g. `0.001` = 10 bps).
     Percent(f64),
+    /// Per share, with a floor per order and a cap as a fraction of trade value.
+    ///
+    /// This is the shape real broker schedules actually take, and the floor is the part that
+    /// matters: a plain per-share rate charges a 10-share trade almost nothing, while a $0.35
+    /// minimum makes that same trade cost 10x the headline rate per share. A strategy that trades
+    /// small and often looks profitable under `PerShare` and is not under this.
+    Bounded {
+        per_share: f64,
+        /// Minimum charged per order.
+        min: f64,
+        /// Cap as a fraction of `qty * price` (e.g. `0.01` = 1%).
+        max_pct: f64,
+    },
 }
 
 impl Commission {
@@ -24,7 +37,53 @@ impl Commission {
             Commission::PerShare(c) => c * qty,
             Commission::PerTrade(c) => c,
             Commission::Percent(f) => f * qty * price,
+            Commission::Bounded {
+                per_share,
+                min,
+                max_pct,
+            } => (per_share * qty).max(min).min(max_pct * qty * price),
         }
+    }
+
+    /// The largest quantity `cash` can buy at `price` once this commission is paid.
+    ///
+    /// Solved in closed form per model rather than by stepping a quantity down until it fits: the
+    /// per-trade case in particular has a fixed cost that no proportional shrink converges on
+    /// cleanly. Returns 0 when the fee alone exhausts the cash.
+    pub fn max_qty(&self, cash: f64, price: f64) -> f64 {
+        if price <= 0.0 || cash <= 0.0 || !price.is_finite() {
+            return 0.0;
+        }
+        let qty = match *self {
+            Commission::None => cash / price,
+            // Each share costs price + c, so the fee folds into the unit price.
+            Commission::PerShare(c) => cash / (price + c).max(f64::MIN_POSITIVE),
+            // A flat fee comes off the top; what remains buys shares.
+            Commission::PerTrade(c) => (cash - c) / price,
+            // Notional grows by the fee fraction, so the affordable notional shrinks by it.
+            Commission::Percent(f) => cash / (price * (1.0 + f)).max(f64::MIN_POSITIVE),
+            Commission::Bounded {
+                per_share,
+                min,
+                max_pct,
+            } => {
+                // Which of the three regimes binds does not depend on the quantity, so each can be
+                // solved directly rather than searched for.
+                if per_share > max_pct * price {
+                    // The cap binds at every size: the fee is a flat fraction of notional.
+                    cash / (price * (1.0 + max_pct)).max(f64::MIN_POSITIVE)
+                } else {
+                    let uncapped = cash / (price + per_share).max(f64::MIN_POSITIVE);
+                    if per_share * uncapped >= min {
+                        uncapped
+                    } else {
+                        // The floor binds: it comes off the top, and the rest buys shares.
+                        (cash - min) / price
+                    }
+                }
+            }
+        };
+        qty.max(0.0)
     }
 }
 

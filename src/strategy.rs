@@ -120,46 +120,37 @@ pub trait Strategy {
     fn on_fill(&mut self, _fill: &Fill) {}
 }
 
-/// Buys with whatever cash is on hand and never sells — the benchmark a strategy has to beat, and
-/// the only one that is honest about a funding schedule: fresh contributions get deployed as they
-/// arrive rather than sitting in cash.
+/// Holds one symbol with the whole account, and never sells — the benchmark a strategy has to
+/// beat, and the only one honest about a funding schedule: fresh contributions get deployed as
+/// they arrive rather than sitting in cash.
 ///
-/// Sizing carries a small `buffer` because an order priced off this bar's close fills at the
-/// *next* bar's open, which may gap up, and commission is charged on top. Without it a
-/// fully-invested order could overdraw the account into an implicit margin loan. Whatever the
-/// buffer leaves behind is simply bought on the following bar, so the drag decays geometrically
-/// instead of persisting.
+/// Expressed as a *notional* buy of the cash on hand, so the engine sizes it at the fill price and
+/// caps it at the cash that actually exists. An order sized from the current close against a
+/// next-bar fill would need a safety buffer to survive a gap; here there is nothing to leave over.
+///
+/// Deliberately not a value target of `equity()`. That target is computed a bar before it fills,
+/// so an overnight gap up leaves the position already worth more than it — and the order resolves
+/// to a *sell*. Buy-and-hold would quietly liquidate every overnight gain and buy it back, which
+/// cost 0.5% of a decade of AAPL before a regression test caught it.
 pub struct BuyHold {
     pub symbol: SymbolId,
-    /// Fraction of the order's notional held back against a gap-up and commission.
-    pub buffer: f64,
-    /// Don't bother ordering below this cash value, so rounding dust doesn't trade forever.
-    pub min_notional: f64,
 }
 
 impl BuyHold {
     pub fn new(symbol: SymbolId) -> Self {
-        Self {
-            symbol,
-            buffer: 0.02,
-            min_notional: 1.0,
-        }
+        Self { symbol }
     }
 }
 
 impl Strategy for BuyHold {
     fn on_bar(&mut self, ctx: &Ctx<'_>) -> Vec<Order> {
-        let Some(bar) = ctx.bar(self.symbol) else {
-            return vec![];
-        };
-        let cash = ctx.cash();
-        if cash < self.min_notional || bar.close <= 0.0 {
+        // No bar means no fill is possible next bar either, so don't bother resting an order.
+        if ctx.bar(self.symbol).is_none() {
             return vec![];
         }
-        vec![Order::buy(
-            self.symbol,
-            cash / (bar.close * (1.0 + self.buffer)),
-        )]
+        // "Spend everything I have." Once fully invested the remaining cash buys less than one
+        // share, the order resolves to nothing, and the engine drops it.
+        vec![Order::buy_notional(self.symbol, ctx.cash())]
     }
 }
 
