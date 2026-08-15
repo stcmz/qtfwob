@@ -5,19 +5,14 @@
 //! the precedence `mdfwob`'s own CLI and MCP server use, so a backtest sees exactly the bars
 //! `mdfwob bars` would print for the same arguments.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use fwob::Reader;
-use fwob_core::Key;
-use jiff::tz::TimeZone;
 use mdfwob_core::analysis::config::{DEFAULT_EXTENDED_HOURS, DEFAULT_RTH_HOURS, DEFAULT_TZ};
-use mdfwob_core::analysis::output::format_epoch_tz;
 use mdfwob_core::analysis::read::{InputKind, file_symbol, input_kind};
-use mdfwob_core::analysis::resample::BarResampler;
 use mdfwob_core::analysis::{
-    ActionTable, AdjustmentMode, BarClock, ForwardFiller, Interval, Resampler, Session, TickQuery,
-    adjust_bars, open_tick_reader, sidecar_path, stream_bars_file, stream_ticks,
+    ActionTable, AdjustmentMode, BarClock, BarStream, Interval, Session, SymbolBars, TickQuery,
+    adjust_bars, symbol_bars,
 };
 
 use crate::model::Bar;
@@ -83,105 +78,17 @@ impl FeedOptions {
     }
 }
 
-/// The last key of a FWOB file, when it has one.
-fn last_key(path: &Path) -> Result<Option<u32>> {
-    let mut reader =
-        Reader::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    if reader.frame_count() == 0 {
-        return Ok(None);
-    }
-    Ok(match reader.last_key()? {
-        Some(Key::U32(time)) => Some(time),
-        _ => None,
-    })
-}
-
-/// Picks a materialized sidecar over the tick source when one is present and current.
-///
-/// A sidecar is derived data and the archive is live, so a file materialized last week silently
-/// truncates every run that reads it. Both checks are O(1) — `last_key` reads a page header, not
-/// data — so the guard is free relative to the ~40 s it saves.
-fn resolve_sidecar(
-    source: &Path,
-    symbol: &str,
-    interval: Interval,
-    use_rth: bool,
-    clock: &BarClock,
-    tz: &TimeZone,
-) -> Result<Option<PathBuf>> {
-    let Some(dir) = source.parent() else {
-        return Ok(None);
-    };
-    let side = sidecar_path(dir, symbol, interval, use_rth);
-    if !side.exists() {
-        return Ok(None);
-    }
-
-    let (Some(bars_last), Some(tick_last)) = (last_key(&side)?, last_key(source)?) else {
-        return Ok(None); // an empty file on either side: fall back to the source
-    };
-
-    // Stale only when a whole bucket beyond the last stored one could be formed. Extra ticks
-    // inside the final bucket make it partial, which `mdfwob sync` re-derives anyway.
-    let next = clock.next_bucket_start(interval, bars_last);
-    if tick_last >= next {
-        bail!(
-            "{} is stale.\n  sidecar ends {}\n  source has ticks through {}\nRefresh it with: \
-             mdfwob sync {} {} {}",
-            side.display(),
-            format_epoch_tz(bars_last, tz),
-            format_epoch_tz(tick_last, tz),
-            source.display(),
-            interval.label(),
-            if use_rth { "rth" } else { "" },
-        );
-    }
-    Ok(Some(side))
-}
-
 /// Loads a symbol's bars from a tick or bar FWOB file.
 ///
-/// Ticks are streamed rather than materialized, so a narrow window over a multi-gigabyte file
-/// stays proportionally cheap. When a current `<SYMBOL>.<interval>.bars.fwob` sits beside a tick
-/// source it is read instead, turning a ~40 s resample into a seek. Corporate-action adjustment is
-/// applied last, in memory, so it is identical either way.
+/// Sourcing is `mdfwob`'s concern: it streams ticks rather than materializing them, substitutes a
+/// current bar sidecar when one exists, and refuses a stale one. None of that is visible here.
+/// What is this crate's concern is corporate-action adjustment, applied last over the materialized
+/// series so `total-return` works — which a forward streaming pass cannot do.
 pub fn load_bars(path: &Path, opts: &FeedOptions) -> Result<(String, Vec<Bar>)> {
     let session = opts.session()?;
     let clock = BarClock::Session(session.clone());
-    let mut kind = input_kind(path)?;
-
-    // Prefer a materialized sidecar, which is already at the requested interval.
-    //
-    // Only the two standard session windows are expressible in a sidecar's name, so a custom
-    // window or forward-fill has to resample from the source: silently serving bars built with
-    // different parameters is precisely the failure this naming scheme exists to prevent.
-    let expressible = opts.hours.is_none() && !opts.fill;
-    let mut path = path.to_path_buf();
-    let mut interval = opts.interval;
-    if opts.use_sidecar
-        && expressible
-        && kind == InputKind::Tick
-        && let Some(want) = opts.interval
-    {
-        let symbol = file_symbol(&path)?;
-        if let Some(side) = resolve_sidecar(
-            &path,
-            &symbol,
-            want,
-            opts.use_rth,
-            &clock,
-            &session.time_zone(),
-        )? {
-            path = side;
-            kind = InputKind::Bar;
-            interval = None; // already at `want`; re-resampling would be a no-op scan
-        }
-    }
-    let path = path.as_path();
-    let opts = &FeedOptions {
-        interval,
-        ..opts.clone()
-    };
+    let symbol = file_symbol(path)?;
+    let kind = input_kind(path)?;
 
     // A stored bar carries its bucket-start timestamp, which for a daily bar is local midnight —
     // outside every intraday session window. Filtering those by session would discard the entire
@@ -194,48 +101,34 @@ pub fn load_bars(path: &Path, opts: &FeedOptions) -> Result<(String, Vec<Bar>)> 
             _ => None,
         },
     };
-
-    let mut bars = Vec::new();
-    let symbol = match kind {
-        InputKind::Tick => {
-            let interval = opts
-                .interval
-                .context("an interval token (e.g. 1d, 5m) is required to backtest a tick file")?;
-            let (mut reader, symbol) = open_tick_reader(path)?;
-            let mut filler = ForwardFiller::new(interval, clock.clone(), opts.fill, |bar| {
-                bars.push(bar);
-                Ok(())
-            });
-            let mut resampler = Resampler::new(interval, clock);
-            stream_ticks(&mut reader, &query, |tick| {
-                resampler.push(&tick, &mut |bar| filler.push(bar))
-            })?;
-            resampler.finish(&mut |bar| filler.push(bar))?;
-            symbol
+    let interval = match (kind, opts.interval) {
+        (InputKind::Tick, None) => {
+            bail!("an interval token (e.g. 1d, 5m) is required to backtest a tick file")
         }
-        InputKind::Bar => match opts.interval {
-            None => stream_bars_file(path, &query, |bar| {
-                bars.push(bar);
-                Ok(())
-            })?,
-            Some(interval) => {
-                let mut filler = ForwardFiller::new(interval, clock.clone(), opts.fill, |bar| {
-                    bars.push(bar);
-                    Ok(())
-                });
-                let mut resampler = BarResampler::new(interval, clock);
-                let symbol = stream_bars_file(path, &query, |bar| {
-                    resampler.push(&bar, &mut |bar| filler.push(bar))
-                })?;
-                resampler.finish(&mut |bar| filler.push(bar))?;
-                symbol
-            }
-        },
+        // A bar file with no interval keeps its stored resolution.
+        // A bar file with no interval keeps its stored resolution; mdfwob handles that.
+        (InputKind::Bar, None) => None,
+        (_, Some(interval)) => Some(interval),
     };
 
-    // Applied last so raw ticks, a raw sidecar, and a re-resampled bar file all yield the same
-    // adjusted series. Keeping sidecars raw is what lets a newly recorded split take effect
-    // without regenerating a single materialized file.
+    let paths = [path.to_path_buf()];
+    let mut bars = Vec::new();
+    symbol_bars(
+        SymbolBars {
+            stream: BarStream::new(&paths, interval, &clock, &query).fill(opts.fill),
+            use_rth: opts.use_rth,
+            // A custom session window is not expressible in a sidecar's name, so it must read the
+            // source rather than risk a file built with different parameters.
+            prefer_sidecar: opts.use_sidecar && opts.hours.is_none(),
+        },
+        &symbol,
+        &session.time_zone(),
+        |bar| {
+            bars.push(bar);
+            Ok(())
+        },
+    )?;
+
     if opts.adjust != AdjustmentMode::Raw {
         let actions = opts.actions.resolve(&symbol, &session.time_zone())?;
         adjust_bars(&mut bars, &actions, opts.adjust);

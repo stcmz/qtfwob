@@ -616,8 +616,6 @@ dependencies = [
 [[package]]
 name = "mdfwob-core"
 version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80b7e1156a71ba67034b5026c30f9a8c145bcd26986c6c84de70fb5374cb628c"
 dependencies = [
  "anyhow",
  "font8x8",

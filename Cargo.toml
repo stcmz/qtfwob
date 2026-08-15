@@ -26,3 +26,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 
 [dev-dependencies]
 toml = "0.8"
+
+# `analysis::feed` lands in mdfwob 1.13; resolve from the sibling checkout until it publishes.
+[patch.crates-io]
+mdfwob-core = { path = "../mdfwob/crates/mdfwob-core" }
