@@ -7,12 +7,11 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use mdfwob_core::analysis::config::{DEFAULT_EXTENDED_HOURS, DEFAULT_RTH_HOURS, DEFAULT_TZ};
-use mdfwob_core::analysis::read::{InputKind, file_symbol, input_kind};
+use mdfwob_core::analysis::read::file_symbol;
 use mdfwob_core::analysis::{
-    ActionTable, AdjustmentMode, BarClock, BarStream, Interval, Session, SymbolBars, TickQuery,
-    adjust_bars, symbol_bars,
+    ActionTable, AdjustmentMode, BarRequest, Interval, Session, adjust_bars, request_bars,
 };
 
 use crate::model::Bar;
@@ -78,51 +77,31 @@ impl FeedOptions {
     }
 }
 
-/// Loads a symbol's bars from a tick or bar FWOB file.
+/// Loads a symbol's bars from a FWOB file.
 ///
-/// Sourcing is `mdfwob`'s concern: it streams ticks rather than materializing them, substitutes a
-/// current bar sidecar when one exists, and refuses a stale one. None of that is visible here.
-/// What is this crate's concern is corporate-action adjustment, applied last over the materialized
-/// series so `total-return` works — which a forward streaming pass cannot do.
+/// Whether that file holds raw ticks, 1-minute bars, or a materialized daily sidecar is `mdfwob`'s
+/// business, not this crate's: the request says which bars are wanted and the answer is the same
+/// either way. That includes the session, which is a row filter against ticks and must *not* be
+/// one against bars — a distinction that belongs next to the storage it describes, and that
+/// silently emptied a windowed backtest the last time this crate tried to make it itself.
+///
+/// What *is* this crate's concern is corporate-action adjustment, applied last over the
+/// materialized series so `total-return` works — which a forward streaming pass cannot do.
 pub fn load_bars(path: &Path, opts: &FeedOptions) -> Result<(String, Vec<Bar>)> {
     let session = opts.session()?;
-    let clock = BarClock::Session(session.clone());
     let symbol = file_symbol(path)?;
-    let kind = input_kind(path)?;
-
-    // A stored bar carries its bucket-start timestamp, which for a daily bar is local midnight —
-    // outside every intraday session window. Filtering those by session would discard the entire
-    // file, so the row filter is a tick-only concern; a bar file was already bucketed upstream.
-    let query = TickQuery {
-        start: opts.start,
-        end: opts.end,
-        session: match kind {
-            InputKind::Tick if opts.use_rth => Some(session.clone()),
-            _ => None,
-        },
-    };
-    let interval = match (kind, opts.interval) {
-        (InputKind::Tick, None) => {
-            bail!("an interval token (e.g. 1d, 5m) is required to backtest a tick file")
-        }
-        // A bar file with no interval keeps its stored resolution.
-        // A bar file with no interval keeps its stored resolution; mdfwob handles that.
-        (InputKind::Bar, None) => None,
-        (_, Some(interval)) => Some(interval),
-    };
 
     let paths = [path.to_path_buf()];
     let mut bars = Vec::new();
-    symbol_bars(
-        SymbolBars {
-            stream: BarStream::new(&paths, interval, &clock, &query).fill(opts.fill),
-            use_rth: opts.use_rth,
+    request_bars(
+        &symbol,
+        BarRequest::new(&paths, opts.interval, &session)
+            .use_rth(opts.use_rth)
+            .fill(opts.fill)
+            .window(opts.start, opts.end)
             // A custom session window is not expressible in a sidecar's name, so it must read the
             // source rather than risk a file built with different parameters.
-            prefer_sidecar: opts.use_sidecar && opts.hours.is_none(),
-        },
-        &symbol,
-        &session.time_zone(),
+            .prefer_sidecar(opts.use_sidecar && opts.hours.is_none()),
         |bar| {
             bars.push(bar);
             Ok(())

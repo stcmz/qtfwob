@@ -192,6 +192,14 @@ Stored prices are raw trade prints, so **splits are corrected on read** from an
 `[actions]` table (see the mdfwob README). AAPL's 2020 4-for-1 otherwise reads as
 a −74% day. `--adjust raw` is available but must be asked for.
 
+**qtfwob does not know how a symbol is stored.** It asks mdfwob for "1d, regular
+hours, this window" and gets the same bars whether the file holds raw ticks, 1m
+bars, or a materialized daily sidecar. That is not just tidiness: the trading
+session is a *row filter* against ticks and must not be one against bars, whose
+timestamps are bucket starts, and a consumer that decided this for itself got it
+wrong the moment a sidecar appeared underneath it. Sidecars are mdfwob's to
+manage; `--no-sidecar` is only an escape hatch for verifying that.
+
 When a materialized `<SYMBOL>.<INTERVAL>.<rth|ext>.bars.fwob` sits beside a tick
 file, it is read instead of resampling — for a decade of MSFT that is **52 s down
 to 0.2 s**. Two guards keep that from being a footgun:
