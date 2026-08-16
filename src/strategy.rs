@@ -76,6 +76,15 @@ impl<'a> Ctx<'a> {
         self.panel.times()[self.t]
     }
 
+    /// How many bars into the run this is, counting from zero.
+    ///
+    /// Safe to expose: it says where the run has *reached*, not how long the run is. The panel's
+    /// total length stays private, so a strategy still cannot tell whether it is near the end —
+    /// which is the knowledge that would let it cheat.
+    pub fn index(&self) -> usize {
+        self.t
+    }
+
     pub fn position(&self, symbol: SymbolId) -> Position {
         self.portfolio.position(symbol)
     }
@@ -154,13 +163,19 @@ impl Strategy for BuyHold {
     }
 }
 
-/// Built-in fast/slow SMA crossover on one symbol: go long one unit on an up-cross, flatten on a
+/// Built-in fast/slow SMA crossover on one symbol: commit cash on an up-cross, flatten on a
 /// down-cross.
+///
+/// Sizes entries as a *notional* fraction of cash rather than a fixed share count. A fixed count is
+/// what makes a crossover sweep meaningless: one share against a six-figure account leaves it 99.9%
+/// cash, so every parameter pair scores a fraction of a percent and the ranking measures rounding
+/// rather than the rule. What a timing rule is worth only shows up when it is actually invested.
 pub struct SmaCross {
     pub symbol: SymbolId,
     pub fast: usize,
     pub slow: usize,
-    pub qty: f64,
+    /// Fraction of available cash to commit on an up-cross. 1.0 = fully invested.
+    pub allocation: f64,
 }
 
 impl SmaCross {
@@ -169,8 +184,14 @@ impl SmaCross {
             symbol,
             fast,
             slow,
-            qty: 1.0,
+            allocation: 1.0,
         }
+    }
+
+    /// Commit only this fraction of cash on entry.
+    pub fn with_allocation(mut self, allocation: f64) -> Self {
+        self.allocation = allocation;
+        self
     }
 }
 
@@ -194,11 +215,79 @@ impl Strategy for SmaCross {
         let crossed_down = prev_fast >= prev_slow && fast < slow;
 
         if crossed_up && ctx.position(s).is_flat() {
-            vec![Order::buy(s, self.qty)]
+            // Notional, not a value target: the size is decided at the fill, so an overnight gap
+            // cannot leave the order over-spent, and it can never reverse into a sell.
+            vec![Order::buy_notional(s, ctx.cash() * self.allocation)]
         } else if crossed_down && ctx.position(s).is_long() {
             vec![Order::sell(s, ctx.position(s).qty.abs())]
         } else {
             vec![]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commission::{Commission, Slippage};
+    use crate::engine::Backtest;
+    use crate::execution::SimExecution;
+
+    /// Down, then up, then down: the fast average crosses up mid-rally and back down in the
+    /// decline, so the run contains one complete round trip.
+    fn round_trip_panel() -> Panel {
+        let prices = [
+            20.0, 18.0, 16.0, 14.0, 12.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 18.0, 16.0, 14.0,
+            12.0, 10.0,
+        ];
+        let bars = prices
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| Bar {
+                time: i as u32 + 1,
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                volume: 100,
+                vwap: p,
+                trades: 1,
+            })
+            .collect();
+        Panel::from_series(vec!["TEST".into()], vec![bars]).unwrap()
+    }
+
+    /// The lowest cash balance the run ever held — how deeply it was actually invested.
+    fn low_water_cash(strategy: SmaCross) -> f64 {
+        let exec = SimExecution::new(Commission::None, Slippage::None);
+        let report = Backtest::new(10_000.0, exec)
+            .run(&round_trip_panel(), &mut { strategy })
+            .unwrap();
+        report
+            .equity
+            .iter()
+            .map(|point| point.cash)
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// The point of the notional sizing: an entry commits the account, not one token share. A
+    /// fixed share count leaves a six-figure account 99.9% in cash, which is what made crossover
+    /// sweeps rank rounding error instead of the rule.
+    #[test]
+    fn an_entry_commits_the_account_rather_than_a_single_share() {
+        let cash = low_water_cash(SmaCross::new(0, 2, 3));
+        assert!(
+            cash < 1_000.0,
+            "expected to be nearly fully invested, but cash never fell below {cash:.2}"
+        );
+    }
+
+    #[test]
+    fn allocation_scales_how_much_of_the_cash_is_committed() {
+        let cash = low_water_cash(SmaCross::new(0, 2, 3).with_allocation(0.25));
+        assert!(
+            (7_000.0..=8_000.0).contains(&cash),
+            "a quarter-allocation should leave about three quarters uninvested, got {cash:.2}"
+        );
     }
 }
