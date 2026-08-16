@@ -9,6 +9,10 @@
 //! matched by an [`execution`] model into fills, a [`portfolio`] books
 //! cash/positions/PnL, and [`metrics`] summarize the resulting equity curve —
 //! all driven by the [`engine`] event loop.
+//!
+//! Alongside it sits a cheaper question: [`signal`] scores a bar without trading
+//! it, and [`ic`] measures whether that score's ordering predicts the return that
+//! follows — an edge check that costs no assumptions about capital or costs.
 
 pub mod cli;
 pub mod commission;
@@ -17,11 +21,13 @@ pub mod execution;
 pub mod features;
 pub mod feed;
 pub mod funding;
+pub mod ic;
 pub mod metrics;
 pub mod model;
 pub mod persist;
 pub mod portfolio;
 pub mod report;
+pub mod signal;
 pub mod strategy;
 pub mod sweep;
 pub mod universe;
