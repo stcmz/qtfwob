@@ -14,8 +14,10 @@
 //! it, and [`ic`] measures whether that score's ordering predicts the return that
 //! follows — an edge check that costs no assumptions about capital or costs.
 
+pub mod alloc;
 pub mod cli;
 pub mod commission;
+pub mod deploy;
 pub mod engine;
 pub mod execution;
 pub mod features;

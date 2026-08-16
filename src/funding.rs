@@ -57,6 +57,19 @@ impl Period {
             Self::Year => (date.year(), 0),
         }
     }
+
+    /// The period a bar timestamp falls in, for callers outside this module.
+    ///
+    /// A rebalance cadence is the same calendar question as a contribution schedule, so it asks it
+    /// through the same code — otherwise "monthly" could quietly mean two different things
+    /// depending on whether money or shares were moving.
+    pub fn boundary_key(self, time: u32, zone: &TimeZone) -> Result<(i16, i8)> {
+        let date = Timestamp::from_second(i64::from(time))
+            .with_context(|| format!("bar timestamp {time} is out of range"))?
+            .to_zoned(zone.clone())
+            .date();
+        Ok(self.key(date))
+    }
 }
 
 /// Where an account's cash comes from over the run.
