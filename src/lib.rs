@@ -17,6 +17,7 @@
 pub mod alloc;
 pub mod cli;
 pub mod commission;
+pub mod config;
 pub mod deploy;
 pub mod engine;
 pub mod execution;
@@ -28,8 +29,10 @@ pub mod metrics;
 pub mod model;
 pub mod persist;
 pub mod portfolio;
+pub mod registry;
 pub mod report;
 pub mod signal;
 pub mod strategy;
 pub mod sweep;
 pub mod universe;
+pub mod validate;

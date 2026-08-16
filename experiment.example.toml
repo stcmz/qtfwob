@@ -1,0 +1,60 @@
+# A complete qtfwob experiment. Run it with `qtfwob run experiment.toml`.
+#
+# Every key is optional and shown here with a realistic value; unknown keys are a hard error, so a
+# typo fails loudly instead of silently reverting to a default.
+
+# Top-level keys must come before the first table header, or TOML reads them as part of that table.
+seed = 42
+
+[data]
+root     = "C:/Users/mc/Downloads/StockData"
+symbols  = ["MSFT", "AAPL", "GOOGL", "AMZN", "META"]
+interval = "1d"          # required when the sources are tick files
+use_rth  = true          # regular hours only; false includes pre/post-market
+tz       = "America/New_York"
+adjust   = "split-only"  # raw | split-only | total-return
+actions  = "C:/Users/mc/Downloads/StockData/actions.toml"
+
+# Windows are written down once, before the search starts, so moving the holdout shows up in a diff.
+[period]
+train = ["2016-08-08", "2021-08-07"]
+test  = ["2021-08-08", "2026-08-07"]
+
+[strategy]
+kind   = "equal-weight"  # buy-hold | sma-cross:F,S | equal-weight | signal-tilt:SIGNAL:GAIN
+deploy = "immediate"     # immediate | linear:BARS | gated:SIGNAL:THRESHOLD
+
+[portfolio]
+rebalance    = "monthly" # always | bars:N | weekly | monthly | quarterly | yearly
+band         = 0.02      # ignore drift smaller than this fraction of equity
+max_turnover = 1.0       # cap on traded value per rebalance
+cash_first   = false     # sell only what cash cannot cover; only bites with a non-zero band
+
+[funding]
+capital = 100000.0
+deposit = 0.0            # recurring contribution; needs `every`
+# every = "monthly"      # weekly | monthly | quarterly | yearly
+
+# ---------------------------------------------------------------------------
+# Costs
+#
+# `bounded:PER_SHARE,MIN,MAX_PCT` is the shape a real broker schedule takes: a per-share rate, a
+# per-order floor, and a cap as a fraction of trade value. The three US-stock schedules Interactive
+# Brokers publishes map onto it directly:
+#
+#   IBKR Lite          commission = "none"                    $0 on US listed stocks and ETFs
+#   IBKR Pro Fixed     commission = "bounded:0.005,1.00,0.01" $0.005/share, $1.00 min, 1% cap
+#   IBKR Pro Tiered    commission = "bounded:0.0035,0.35,0.01" $0.0035/share, $0.35 min, 1% cap
+#
+# The Tiered rate is the first tier (up to 300k shares/month); it steps down with volume. Note what
+# `bounded` does *not* model: Tiered quotes commission only, and adds pass-through clearing
+# (~$0.0002/share), exchange fees, and regulatory fees (SEC on sells, FINRA TAF) on top. Folding
+# clearing into the per-share rate — 0.0037 rather than 0.0035 — gets closer; exchange fees vary by
+# venue and can be a rebate, so they are left out rather than guessed. Tiered is therefore modelled
+# slightly cheap here, which is the wrong direction for a backtest to err, so prefer the Fixed
+# schedule when you want a conservative number.
+# ---------------------------------------------------------------------------
+[costs]
+commission = "bounded:0.0035,0.35,0.01"
+slippage   = "bps:2"
+fractional = false       # whole shares, as a venue actually trades

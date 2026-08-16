@@ -55,7 +55,7 @@ A strategy is a Rust type implementing one trait. It reads features from the sam
 use qtfwob::model::{Order, SymbolId};
 use qtfwob::strategy::{Ctx, Strategy};
 
-pub struct SmaCross { pub symbol: SymbolId, pub fast: usize, pub slow: usize, pub qty: f64 }
+pub struct SmaCross { pub symbol: SymbolId, pub fast: usize, pub slow: usize, pub allocation: f64 }
 
 impl Strategy for SmaCross {
     // Stay flat until the slow average is warm — no cold-start trades, no look-ahead.
@@ -72,7 +72,8 @@ impl Strategy for SmaCross {
             && fast > slow;
 
         if up && ctx.position(s).is_flat() {
-            vec![Order::buy(s, self.qty)]
+            // Sized at the fill price, so a gap can't over-spend the cash on hand.
+            vec![Order::buy_notional(s, ctx.cash() * self.allocation)]
         } else if fast < slow && ctx.position(s).is_long() {
             vec![Order::sell(s, ctx.position(s).qty.abs())]
         } else {
@@ -101,11 +102,14 @@ logic cannot reach forward even by accident.
 qtfwob backtest AAPL.fwob 1d sma-cross:20,50 --capital 100000 --commission per-share:0.005
 qtfwob backtest AAPL.fwob 5m sma-cross:10,30 --slippage bps:1 --output run/ --report run/equity.png
 qtfwob backtest MSFT.fwob 1d buy-hold --capital 0 --deposit 1000 --every monthly
+qtfwob ic MSFT.fwob AAPL.fwob GOOGL.fwob --interval 1d --signal rsi:14 --horizons 1,5,20,60
 ```
 
-Positional tokens are order-independent: an interval (`1d`, `5m`, … — required for a tick file,
-ignored for a bar file) and a strategy (`buy-hold` or `sma-cross:FAST,SLOW`). A tick file is
-resampled to the interval; a bar file is used as-is.
+Positional tokens are order-independent: one or more `.fwob` files, an interval (`1d`, `5m`, … —
+required for a tick file, ignored for a bar file), and a strategy. A tick file is resampled to the
+interval; a bar file is used as-is. Single-symbol strategies are `buy-hold` and
+`sma-cross:FAST,SLOW`; several files make it a portfolio run, which takes `equal-weight` or
+`signal-tilt:SIGNAL:GAIN` instead.
 
 Options:
 
@@ -116,6 +120,11 @@ Options:
                        bounded:PER_SHARE,MIN,MAX_PCT
 --slippage SPEC        none | bps:X | per-share:X
 --fractional           allow fractional shares (default: whole shares)
+--rebalance SPEC       always | bars:N | weekly | monthly (default) | quarterly | yearly
+--band F               no-trade band as a fraction of equity (default 0.02)
+--max-turnover F       cap on traded value per rebalance (default 1.0)
+--cash-first           sell only what cash cannot cover; pairs with --band
+--deploy SPEC          immediate (default) | linear:BARS | gated:SIGNAL:THRESHOLD
 --output DIR           write <symbol>.trades.fwob and <symbol>.equity.fwob
 --report FILE.png      write an equity + drawdown chart over the price candles
 --extended             include pre/post-market (default: regular hours only)
@@ -229,6 +238,157 @@ rather than raw return favors settings that make money smoothly instead of the m
 A broad plateau of good neighboring results is a better sign than a single lucky spike, which is
 usually overfit.
 
+The leaderboard's last column is the **deflated Sharpe ratio**: the probability this cell's Sharpe
+beats the best of that many lucky draws, given how many cells the sweep evaluated. Read it as the
+antidote to the leaderboard above it — the top row of any sweep looks good by construction, and DSR
+is what says whether it survives its own search. Roughly 0.95+ is a result; below 0.5 is
+indistinguishable from the best of that many coin flips.
+
+## Portfolios: weights, rebalancing, deployment
+
+Pass several files and a portfolio strategy, and the run becomes a panel on one union calendar:
+
+```text
+qtfwob backtest MSFT.fwob AAPL.fwob GOOGL.fwob 1d equal-weight --rebalance monthly --band 0.02
+```
+
+A **weight strategy** says only what mix to hold — `equal-weight`, or `signal-tilt:SIGNAL:GAIN`,
+which scales each name by its cross-sectional rank on a signal. Weights are long-only, non-negative,
+and sum to at most 1, so a target can never lever the account; the remainder is cash. Shorting stays
+at the order level, because a short's cash accounting is not "one minus the invested fraction" and
+pretending otherwise would misstate exposure.
+
+Ship `equal-weight` as the comparison in every report. Naive 1/N beat a long list of optimizers
+out-of-sample in DeMiguel, Garlappi & Uppal (2009) — an allocator that cannot beat it has not earned
+its complexity.
+
+The **rebalancer** turns that mix into orders, and every knob on it exists to avoid trading:
+
+```text
+--rebalance monthly    cadence: always | bars:N | weekly | monthly | quarterly | yearly
+--band 0.02            ignore drift smaller than this fraction of equity
+--max-turnover 0.25    cap traded value per rebalance; trades scale down together
+--cash-first           sell only what cash cannot cover
+```
+
+`--cash-first` is narrower than it sounds, and worth knowing when it does nothing: for a target that
+sums to 1 with no band, `buys − sells = cash` identically, so every rebalance is *already*
+self-funding and the flag cannot change a single order. It bites only when the band breaks that
+identity — underweights inside the band, an overweight outside it — where the plain path sells to
+fund nothing. That is why it pairs with a non-zero `--band`.
+
+**Deployment** is the third axis: not what to own, but how fast to get there.
+
+```text
+--deploy immediate           commit as soon as there is a target (default)
+--deploy linear:250          average in over 250 bars
+--deploy gated:-rsi:14:-30   hold cash until RSI drops below 30, per symbol
+```
+
+Gating tests `score >= threshold`, so invert the signal with `-` to gate on the low side. Keeping
+this separate is what makes **allocation × deployment × funding** three axes you can vary one at a
+time — a "strategy" that tangles them cannot be attributed, which is how an allocation accident gets
+reported as an edge.
+
+## Signals: is there an edge at all?
+
+A backtest answers "would this rule have made money", which bundles the signal, the sizing, the
+costs, and the calendar into one number. `qtfwob ic` answers the cheaper question first — does this
+number's *ordering* predict the return that follows? — with no capital, no orders, and no costs
+involved.
+
+```text
+qtfwob ic MSFT.fwob AAPL.fwob GOOGL.fwob --interval 1d --signal dist:20 --horizons 1,5,20,60
+```
+
+Signals are `mom:N` (trailing N-bar return), `dist:N` (distance from the N-bar SMA, as a fraction),
+or any mdfwob indicator spec (`rsi:14`, `vol:20`, `ret:simple`, …). Prefix with `-` to invert.
+
+The measure is the **information coefficient**: the Spearman rank correlation between the score and
+the forward return. Rank, not Pearson, so it is invariant to any monotone rescaling of the signal
+and one crash day cannot dominate it.
+
+Two numbers come back, and they are different claims:
+
+- **Per symbol** (one row each) — a *timing* question: when this signal is high for this stock, does
+  this stock rise?
+- **Cross-sectional** — a *picking* question: does today's highest-scoring symbol beat today's
+  lowest? This is what a long/short book actually harvests, and it needs at least three symbols.
+
+Honest daily-bar ICs are small. Around 0.03 is a real, tradable edge; past ~0.15 on liquid equities,
+suspect a bug before a discovery. The reported t-stat is deliberately generous — overlapping
+horizons share bars, so the effective sample is far below `n` at anything but `h=1`. It ranks
+candidates; it does not license a claim.
+
+Inverting a signal is not a second opinion: `IC(-s) == -IC(s)` exactly, so a contrarian result and
+its momentum mirror are one measurement reported twice.
+
+The decay curve across horizons also sets **rebalance cadence**. If the IC is as strong at 20 bars
+as at 1, trading daily pays roughly twenty times the cost for the same information.
+
+## Experiments as data
+
+A command line is fine for one question and hopeless as a record. `experiment.example.toml`
+describes a whole run — symbols, window, strategy, costs, funding — in one file that can be diffed,
+reviewed, and committed next to the finding it produced:
+
+```text
+qtfwob run experiment.toml --registry runs/
+qtfwob run experiment.toml --registry runs/ --test    # spend the holdout, deliberately
+```
+
+Unknown keys are a hard error. A `band` misspelled `bands` would otherwise revert to its default and
+quietly report a different strategy than the one written down.
+
+`--test` selects the `[period] test` window instead of `train`. Having to name it is the point: a
+holdout you must ask for by name is one you cannot burn by forgetting which config you loaded.
+
+### The run registry
+
+`--registry DIR` appends one JSON line per run to `DIR/runs.jsonl` — config hash, git sha, data
+fingerprint, parameters, and the metrics verbatim. It exists for one reason: **you cannot discount a
+result for multiple testing if you did not count the tests.** A sweep of 200 parameter pairs returns
+a flattering best cell whether or not any edge exists, and the only defence is knowing that 200
+hypotheses were burned to find it.
+
+The data fingerprint records the *actual* first and last bar times, not the requested window, so a
+run against an archive that has since grown is not silently compared against one that saw different
+bars. Append-only, never rewritten: a registry you can edit is one that can lose an inconvenient
+trial.
+
+### Validation
+
+`qtfwob::validate` provides the splitting and discounting the rest of the tooling is meant to feed:
+
+```rust
+walk_forward(n, train, test, embargo) -> Vec<Split>   // rolling, non-overlapping test windows
+purge(&mut splits, label_horizon)                     // drop training bars whose labels leak
+deflated_sharpe(observed, trials, n, skew, kurt)      // discount for the search that found it
+```
+
+Both leakage guards exist for the same reason. A signal scored against a 20-bar forward return
+knows about 20 bars past its own timestamp, so the last 20 training observations already contain the
+start of the test set; `purge` removes them, and the embargo drops bars just after the test window
+where serial correlation carries the same information backwards. Any horizon but `h=1` needs both.
+
+### Broker costs
+
+`bounded:PER_SHARE,MIN,MAX_PCT` is the shape a real schedule takes — a per-share rate, a per-order
+floor, and a cap as a fraction of trade value. The three US-stock schedules Interactive Brokers
+publishes map onto it directly:
+
+| Plan | Spec |
+|---|---|
+| IBKR Lite | `none` — $0 on US listed stocks and ETFs |
+| IBKR Pro Fixed | `bounded:0.005,1.00,0.01` |
+| IBKR Pro Tiered | `bounded:0.0035,0.35,0.01` (first tier, ≤300k shares/month) |
+
+Note what `bounded` does **not** model: Tiered quotes commission only and adds pass-through clearing
+(~$0.0002/share), exchange fees, and regulatory fees on top. Folding clearing into the rate — 0.0037
+rather than 0.0035 — gets closer; exchange fees vary by venue and can be a rebate, so they are left
+out rather than guessed. Tiered is therefore modelled slightly *cheap*, which is the wrong direction
+for a backtest to err.
+
 ## Artifacts
 
 `--output` writes two FWOB files with the same fixed-point convention as mdfwob, so they are
@@ -263,7 +423,8 @@ Excel, while CAGR uses the calendar year of 365.2425 days.
 The engine is a library first; the CLI is a thin shell. `Backtest::new(capital, exec).run(&panel,
 &mut strategy)` returns `Result<BacktestReport { equity, trades, metrics }>`; `Backtest::funded`
 takes a `FundingSchedule` instead of a lump. See the modules `model`, `strategy`, `execution`,
-`portfolio`, `engine`, `funding`, `metrics`, `feed`, `universe`, `persist`, `report`, `sweep`.
+`portfolio`, `engine`, `funding`, `metrics`, `feed`, `universe`, `persist`, `report`, `sweep`,
+`alloc`, `deploy`, `config`, `registry`, and — independent of the engine — `signal` and `ic`.
 
 ## Install
 
@@ -290,9 +451,8 @@ git config core.hooksPath .githooks
 
 ## Roadmap
 
-Target-weight strategies with a banded rebalancer, a signal layer with information-coefficient and
-decay studies, experiment config-as-data with a run registry, walk-forward validation with trial
-counting and deflated Sharpe, parallel sweeps. Then: live broker / real-time portfolio (behind the
+Walk-forward validation with purging, embargo, and deflated Sharpe sourced from the registry's trial
+count; parallel sweeps. Then: live broker / real-time portfolio (behind the
 `Account` / `ExecutionModel` traits), borrow / financing costs, latency models.
 
 ## Release

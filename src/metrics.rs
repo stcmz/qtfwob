@@ -43,7 +43,10 @@ pub struct EquityPoint {
 }
 
 /// Summary performance of a run.
-#[derive(Debug, Clone, Copy)]
+///
+/// Serializable so a run can be recorded verbatim in the registry — the trial count that a
+/// deflated Sharpe needs is only trustworthy if the numbers beside it were never retyped.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub struct Metrics {
     /// Net investor capital put in (deposits less withdrawals).
     pub contributed: f64,
@@ -84,19 +87,14 @@ pub struct BacktestReport {
 /// Computes summary [`Metrics`] from the equity curve and closed trades.
 ///
 /// `traded_notional` is the run's total `|qty * price|`, used for turnover.
-pub fn compute_metrics(equity: &[EquityPoint], trades: &[Trade], traded_notional: f64) -> Metrics {
-    let contributed: f64 = equity.iter().map(|p| p.flow).sum();
-    let end_equity = equity.last().map_or(0.0, |p| p.equity);
-    let total_return = if contributed > 0.0 {
-        end_equity / contributed - 1.0
-    } else {
-        0.0
-    };
-
-    // Per-bar returns with the bar's own inflow removed from the base. The flow lands before the
-    // bar is marked, so the capital at risk over the step is the previous close plus that flow —
-    // which makes this exact under our timing convention, not a Dietz approximation.
-    let returns: Vec<f64> = equity
+/// Per-bar returns with the bar's own inflow removed from the base.
+///
+/// The flow lands before the bar is marked, so the capital at risk over the step is the previous
+/// close plus that flow — which makes this exact under our timing convention, not a Dietz
+/// approximation. Exposed because the shape of this series (its skew and kurtosis) is what
+/// [`crate::validate::deflated_sharpe`] needs to discount a Sharpe honestly.
+pub fn bar_returns(equity: &[EquityPoint]) -> Vec<f64> {
+    equity
         .windows(2)
         .map(|w| {
             let base = w[0].equity + w[1].flow;
@@ -106,7 +104,19 @@ pub fn compute_metrics(equity: &[EquityPoint], trades: &[Trade], traded_notional
                 0.0
             }
         })
-        .collect();
+        .collect()
+}
+
+pub fn compute_metrics(equity: &[EquityPoint], trades: &[Trade], traded_notional: f64) -> Metrics {
+    let contributed: f64 = equity.iter().map(|p| p.flow).sum();
+    let end_equity = equity.last().map_or(0.0, |p| p.equity);
+    let total_return = if contributed > 0.0 {
+        end_equity / contributed - 1.0
+    } else {
+        0.0
+    };
+
+    let returns = bar_returns(equity);
 
     // Growth of one unit: the equity curve with contributions factored out.
     let mut index = 1.0_f64;
