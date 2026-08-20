@@ -115,6 +115,17 @@ impl<'a> Ctx<'a> {
     pub fn rsi(&self, symbol: SymbolId, period: usize) -> Option<f64> {
         self.indicator(symbol, Rsi { period })
     }
+
+    /// A signal's value on this symbol's most recent bar at or before now.
+    ///
+    /// Cached over the symbol's full series and indexed by bar, exactly like `indicator`. A weight
+    /// strategy that instead called `signal.compute(ctx.history(s))` each rebalance would recompute
+    /// the whole column every time — quadratic in the run length, and the reason this exists.
+    pub fn signal(&self, symbol: SymbolId, sig: &dyn crate::signal::Signal) -> Option<f64> {
+        let i = self.panel.cursor(symbol, self.t)?;
+        self.feats
+            .signal_value(symbol, sig, self.panel.series(symbol), i)
+    }
 }
 
 /// A trading strategy: turns bars + account state into orders (filled next bar).

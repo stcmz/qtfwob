@@ -401,18 +401,14 @@ impl WeightStrategy for SignalTilt {
     }
 
     fn target(&mut self, ctx: &Ctx<'_>) -> Weights {
-        // Score every symbol on its own history through today. `history` is clamped to `..=t`, so
-        // this cannot see a future bar.
-        //
-        // This recomputes the whole column on each rebalance, which is quadratic in the run
-        // length. Cheap at a monthly cadence and wasteful at `always`; signals do not yet share
-        // the indicator [`FeatureCache`](crate::features::FeatureCache), which is the fix.
+        // Score every symbol through today. The cache computes each column once over the full
+        // series and indexes by bar; that is equivalent to computing over `bars[..=t]` only
+        // because signals are causal, which `signal.rs` asserts directly.
         let scored: Vec<(SymbolId, f64)> = ctx
             .ids()
             .filter_map(|s| {
-                let bars = ctx.history(s);
-                let score = *self.signal.compute(bars).last()?;
-                score.filter(|v| v.is_finite()).map(|v| (s, v))
+                let score = ctx.signal(s, self.signal.as_ref())?;
+                score.is_finite().then_some((s, score))
             })
             .collect();
         if scored.len() < 2 {

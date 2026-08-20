@@ -80,6 +80,48 @@ impl FeatureCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// A [`Signal`](crate::signal::Signal)'s full column, memoized like an indicator's.
+    ///
+    /// Same causality argument, and it rests on the same test: `signal.rs` asserts that every
+    /// shipped signal's value at index `i` is unchanged by later bars, so computing over the whole
+    /// series and reading position `t` is equivalent to computing over `bars[..=t]`.
+    ///
+    /// Keys are namespaced with `sig:` so a signal and an indicator that happen to share a name
+    /// cannot overwrite one another's column.
+    pub fn signal_column(
+        &self,
+        symbol: SymbolId,
+        sig: &dyn crate::signal::Signal,
+        bars: &[Bar],
+    ) -> Column {
+        let key = (symbol, format!("sig:{}", sig.name()));
+        {
+            let cols = self.cols.borrow();
+            if let Some(col) = cols.get(&key)
+                && col.len() == bars.len()
+            {
+                return Arc::clone(col);
+            }
+        }
+        let col = Arc::new(sig.compute(bars));
+        self.cols.borrow_mut().insert(key, Arc::clone(&col));
+        col
+    }
+
+    /// The signal's value at bar `t`, or `None` during warm-up or past the end.
+    pub fn signal_value(
+        &self,
+        symbol: SymbolId,
+        sig: &dyn crate::signal::Signal,
+        bars: &[Bar],
+        t: usize,
+    ) -> Option<f64> {
+        self.signal_column(symbol, sig, bars)
+            .get(t)
+            .copied()
+            .flatten()
+    }
 }
 
 #[cfg(test)]

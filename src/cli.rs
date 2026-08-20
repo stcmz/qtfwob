@@ -6,6 +6,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use mdfwob_core::analysis::{ActionTable, AdjustmentMode, Interval, load_actions};
 
+use rayon::prelude::*;
+
 use crate::alloc::{Cadence, EqualWeight, Rebalancer, SignalTilt, WeightAdapter, Weights};
 use crate::commission::{Commission, Slippage};
 use crate::config::Experiment;
@@ -39,6 +41,8 @@ enum Command {
     Ic(IcArgs),
     /// Run an experiment described by a TOML file, recording it for provenance.
     Run(RunArgs),
+    /// Walk an experiment forward through rolling out-of-sample windows.
+    Wf(WfArgs),
 }
 
 impl Cli {
@@ -47,6 +51,7 @@ impl Cli {
             Command::Backtest(args) => args.run(),
             Command::Ic(args) => args.run(),
             Command::Run(args) => args.run(),
+            Command::Wf(args) => args.run(),
         }
     }
 }
@@ -164,7 +169,7 @@ Options:
   --no-sidecar           resample from source, ignoring any .bars.fwob")]
 struct BacktestArgs {
     /// One or more FWOB files, an optional interval token, and a strategy token (see below).
-    #[arg(value_name = "TOKEN", num_args = 1..)]
+    #[arg(value_name = "TOKEN", num_args = 1.., required = true)]
     tokens: Vec<String>,
     /// Lump sum deposited on the first bar.
     #[arg(long, default_value_t = 100_000.0)]
@@ -374,30 +379,38 @@ impl BacktestArgs {
 
         // (spec, metrics, (per-bar sharpe, observations, skew, kurtosis))
         type Row = (String, Metrics, (f64, usize, f64, f64));
-        let mut rows: Vec<Row> = Vec::with_capacity(combos.len());
-        for combo in &combos {
-            let run_spec = if params.is_empty() {
-                name.to_string()
-            } else {
-                format!("{name}:{}", combo.join(","))
-            };
-            let mut strategy = self.strategy(&run_spec, panel.len())?;
-            let report = Backtest::funded(funding.clone(), exec).run(panel, strategy.as_mut())?;
-            // Deflation needs the per-bar returns' shape, not just their Sharpe: negative skew and
-            // fat tails make the same number less impressive.
-            let returns = crate::metrics::bar_returns(&report.equity);
-            let (skew, kurt) = validate::moments(&returns);
-            let per_bar = if report.metrics.periods_per_year > 0.0 {
-                report.metrics.sharpe / report.metrics.periods_per_year.sqrt()
-            } else {
-                0.0
-            };
-            rows.push((
-                run_spec,
-                report.metrics,
-                (per_bar, returns.len(), skew, kurt),
-            ));
-        }
+        // Cells are independent — each builds its own strategy and portfolio over a shared,
+        // read-only panel — so they parallelize without coordination. Results are collected and
+        // then sorted, which keeps the leaderboard identical to the serial version regardless of
+        // completion order; a sweep whose ranking depended on thread scheduling would not be
+        // reproducible, and reproducibility is the property the registry is built on.
+        let mut rows: Vec<Row> = combos
+            .par_iter()
+            .map(|combo| -> Result<Row> {
+                let run_spec = if params.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{name}:{}", combo.join(","))
+                };
+                let mut strategy = self.strategy(&run_spec, panel.len())?;
+                let report =
+                    Backtest::funded(funding.clone(), exec).run(panel, strategy.as_mut())?;
+                // Deflation needs the per-bar returns' shape, not just their Sharpe: negative skew
+                // and fat tails make the same number less impressive.
+                let returns = crate::metrics::bar_returns(&report.equity);
+                let (skew, kurt) = validate::moments(&returns);
+                let per_bar = if report.metrics.periods_per_year > 0.0 {
+                    report.metrics.sharpe / report.metrics.periods_per_year.sqrt()
+                } else {
+                    0.0
+                };
+                Ok((
+                    run_spec,
+                    report.metrics,
+                    (per_bar, returns.len(), skew, kurt),
+                ))
+            })
+            .collect::<Result<Vec<Row>>>()?;
         rows.sort_by(|a, b| metric.score(&b.1).total_cmp(&metric.score(&a.1)));
 
         // Every cell is a trial, whether or not it was the one reported. Counting them is what
@@ -639,17 +652,28 @@ struct RunArgs {
     /// have to ask for by name is one you cannot burn by forgetting which config you loaded.
     #[arg(long)]
     test: bool,
+    /// Confirms that spending the holdout is intended.
+    ///
+    /// Deliberate friction, and the flag is long and ugly on purpose. A holdout is spendable
+    /// exactly once, and it is usually spent by an absent-minded rerun rather than by a decision.
+    #[arg(long)]
+    i_am_burning_the_holdout: bool,
 }
 
-impl RunArgs {
-    fn run(self) -> Result<()> {
-        let experiment = Experiment::load(&self.config)?;
-        let window = if self.test {
-            experiment.period.test.as_ref()
-        } else {
-            experiment.period.train.as_ref()
-        };
+/// Everything an [`Experiment`] resolves to before a strategy is chosen.
+///
+/// Shared by `run` and `wf` so a config cannot mean two different things depending on which
+/// subcommand read it — the walk-forward windows would otherwise be scored against subtly
+/// different bars than the single run they are meant to validate.
+struct Prepared {
+    panel: Panel,
+    exec: SimExecution,
+    tz: String,
+    label: String,
+}
 
+impl Prepared {
+    fn build(experiment: &Experiment, window: Option<&[String; 2]>) -> Result<Self> {
         let interval = match &experiment.data.interval {
             Some(token) => Some(
                 Interval::parse(token).with_context(|| format!("unknown interval {token:?}"))??,
@@ -682,27 +706,6 @@ impl RunArgs {
 
         let panel = Panel::load(&experiment.paths(), &feed)?;
         let label = panel.symbols().join(", ");
-
-        let mut flows = FundingSchedule::Lump {
-            amount: experiment.funding.capital,
-        }
-        .materialize(panel.times())?;
-        if let Some(token) = &experiment.funding.every {
-            let period = Period::parse(token)
-                .with_context(|| format!("unknown [funding] every {token:?}"))?;
-            flows.extend(
-                FundingSchedule::Periodic {
-                    amount: experiment.funding.deposit,
-                    period,
-                    tz: tz.clone(),
-                    start: None,
-                }
-                .materialize(panel.times())?,
-            );
-        }
-        flows.sort_by_key(|flow| flow.time);
-        let funding = FundingSchedule::Explicit { flows };
-
         let exec = SimExecution::new(
             parse_commission(&experiment.costs.commission)?,
             parse_slippage(&experiment.costs.slippage)?,
@@ -713,9 +716,46 @@ impl RunArgs {
             Lot::default()
         });
 
-        let mut strategy = build_strategy(
+        Ok(Self {
+            panel,
+            exec,
+            tz,
+            label,
+        })
+    }
+
+    /// The funding schedule materialized against `times`, which is the whole panel for a single
+    /// run and one split's calendar for a walk-forward window.
+    fn funding_for(&self, experiment: &Experiment, times: &[u32]) -> Result<FundingSchedule> {
+        let mut flows = FundingSchedule::Lump {
+            amount: experiment.funding.capital,
+        }
+        .materialize(times)?;
+        if let Some(token) = &experiment.funding.every {
+            let period = Period::parse(token)
+                .with_context(|| format!("unknown [funding] every {token:?}"))?;
+            flows.extend(
+                FundingSchedule::Periodic {
+                    amount: experiment.funding.deposit,
+                    period,
+                    tz: self.tz.clone(),
+                    start: None,
+                }
+                .materialize(times)?,
+            );
+        }
+        flows.sort_by_key(|flow| flow.time);
+        Ok(FundingSchedule::Explicit { flows })
+    }
+
+    fn funding(&self, experiment: &Experiment) -> Result<FundingSchedule> {
+        self.funding_for(experiment, self.panel.times())
+    }
+
+    fn strategy(&self, experiment: &Experiment, symbols: usize) -> Result<Box<dyn Strategy>> {
+        build_strategy(
             &experiment.strategy.kind,
-            panel.len(),
+            symbols,
             Rebalancer::new(
                 experiment.portfolio.band,
                 experiment.portfolio.max_turnover,
@@ -723,24 +763,204 @@ impl RunArgs {
             ),
             &experiment.portfolio.rebalance,
             &experiment.strategy.deploy,
-            &tz,
-        )?;
-        let report = Backtest::funded(funding, exec).run(&panel, strategy.as_mut())?;
+            &self.tz,
+        )
+    }
+}
+
+impl RunArgs {
+    fn run(self) -> Result<()> {
+        let experiment = Experiment::load(&self.config)?;
+        let window = if self.test {
+            self.burn_the_holdout(&experiment)?
+        } else {
+            experiment.period.train.as_ref()
+        };
+
+        let prepared = Prepared::build(&experiment, window)?;
+        let funding = prepared.funding(&experiment)?;
+        let mut strategy = prepared.strategy(&experiment, prepared.panel.len())?;
+        let report =
+            Backtest::funded(funding, prepared.exec).run(&prepared.panel, strategy.as_mut())?;
 
         println!(
             "window            {}",
             if self.test { "test" } else { "train" }
         );
-        print_report(&label, &report);
+        print_report(&prepared.label, &report);
 
         if let Some(dir) = &self.registry {
-            let record = build_record(&experiment, &panel, &report, self.test);
+            let record = build_record(&experiment, &prepared.panel, &report, self.test);
             registry::append(dir, &record)?;
             let trials = registry::trials(dir, &record.family)?;
             println!("registry          {} (trial {trials})", record.run_id);
         }
         Ok(())
     }
+
+    /// Guards the holdout behind a second, deliberately awkward flag.
+    ///
+    /// The friction is the feature. A holdout is spendable exactly once, and the way it usually
+    /// gets spent is not a decision but an absent-minded rerun — so the flag is long, ugly, and
+    /// impossible to type by accident.
+    fn burn_the_holdout<'a>(&self, experiment: &'a Experiment) -> Result<Option<&'a [String; 2]>> {
+        if !self.i_am_burning_the_holdout {
+            bail!(
+                "--test spends the holdout, which is spendable once. Pass \
+                 --i-am-burning-the-holdout as well if that is genuinely what you mean."
+            );
+        }
+        if experiment.period.test.is_none() {
+            bail!("--test was given but [period] test is not set in the config");
+        }
+        Ok(experiment.period.test.as_ref())
+    }
+}
+
+#[derive(Args)]
+#[command(
+    after_help = "Each split trains on `--train` bars and is scored on the `--test` bars that
+follow, with `--embargo` bars dropped between them. Only the test window is
+scored: the training bars run so indicators are warm, and their equity is
+discarded.
+
+Return-based metrics only. TWR, Sharpe and drawdown are meaningful on a
+sub-window; contributed capital, IRR and total return are not, because the
+capital arrived before the window opened."
+)]
+struct WfArgs {
+    /// TOML experiment file. See `experiment.example.toml`.
+    config: PathBuf,
+    /// Bars each split trains on.
+    #[arg(long, default_value_t = 756)]
+    train: usize,
+    /// Bars each split is scored on.
+    #[arg(long, default_value_t = 252)]
+    test: usize,
+    /// Bars dropped between training and testing.
+    ///
+    /// Serial correlation carries information across a hard boundary, so a model fitted right up
+    /// to the edge is partly fitted to its own test set.
+    #[arg(long, default_value_t = 20)]
+    embargo: usize,
+    /// Append each split to `<DIR>/runs.jsonl`.
+    #[arg(long)]
+    registry: Option<PathBuf>,
+}
+
+impl WfArgs {
+    fn run(self) -> Result<()> {
+        let experiment = Experiment::load(&self.config)?;
+        // Walk inside the training period by default. The holdout stays untouched — validating a
+        // strategy must not be a way to spend it by the back door.
+        let prepared = Prepared::build(&experiment, experiment.period.train.as_ref())?;
+        let splits =
+            validate::walk_forward(prepared.panel.bars(), self.train, self.test, self.embargo);
+        if splits.is_empty() {
+            bail!(
+                "{} bars cannot fit a {}+{}+{} split; shorten --train/--test or widen [period] train",
+                prepared.panel.bars(),
+                self.train,
+                self.embargo,
+                self.test
+            );
+        }
+
+        println!("symbol            {}", prepared.label);
+        println!("bars              {}", prepared.panel.bars());
+        println!(
+            "splits            {} (train {}, embargo {}, test {})",
+            splits.len(),
+            self.train,
+            self.embargo,
+            self.test
+        );
+        println!();
+        println!(
+            "{:>5}  {:>12} {:>8} {:>9} {:>8} {:>7}",
+            "split", "test bars", "trades", "TWR%", "maxDD%", "sharpe"
+        );
+
+        let mut scores = Vec::with_capacity(splits.len());
+        for (i, split) in splits.iter().enumerate() {
+            // Run from the start of training so indicators are warm by the time the test window
+            // opens, then score only the test portion.
+            let sub = prepared.panel.slice(split.train.start..split.test.end)?;
+            let funding = prepared.funding_for(&experiment, sub.times())?;
+            let mut strategy = prepared.strategy(&experiment, sub.len())?;
+            let report = Backtest::funded(funding, prepared.exec).run(&sub, strategy.as_mut())?;
+
+            let metrics = score_window(&report, split.test.start - split.train.start);
+            println!(
+                "{:>5}  {:>12} {:>8} {:>9.2} {:>8.2} {:>7.3}",
+                i + 1,
+                metrics.0,
+                metrics.1.num_trades,
+                metrics.1.twr * 100.0,
+                metrics.1.max_drawdown * 100.0,
+                metrics.1.sharpe
+            );
+            scores.push(metrics.1);
+
+            if let Some(dir) = &self.registry {
+                let mut record = build_record(&experiment, &sub, &report, false);
+                record.run_id = format!("{}-wf{}", record.run_id, i + 1);
+                record.metrics = metrics.1;
+                record
+                    .params
+                    .insert("window".into(), format!("wf-split-{}", i + 1));
+                registry::append(dir, &record)?;
+            }
+        }
+
+        let twrs: Vec<f64> = scores.iter().map(|m| m.twr).collect();
+        let positive = twrs.iter().filter(|t| **t > 0.0).count();
+        let mean = twrs.iter().sum::<f64>() / twrs.len() as f64;
+        let mean_sharpe = scores.iter().map(|m| m.sharpe).sum::<f64>() / scores.len() as f64;
+        let worst = twrs.iter().copied().fold(f64::INFINITY, f64::min);
+
+        println!();
+        println!("mean TWR          {:.2}%", mean * 100.0);
+        println!("worst split       {:.2}%", worst * 100.0);
+        println!("mean sharpe       {mean_sharpe:.3}");
+        println!("splits positive   {}/{}", positive, twrs.len());
+        // Consistency across splits is the point. A high mean carried by one window says the rule
+        // worked once, which is what an in-sample fit looks like from the outside.
+        println!(
+            "\nConsistency matters more than the mean here: a high average carried by one split \
+             is what an overfit rule looks like from outside."
+        );
+        Ok(())
+    }
+}
+
+/// Re-scores a report over just the bars from `offset` onward.
+///
+/// Returns the observation count alongside the metrics. Only return-based figures survive this
+/// slicing: the capital was contributed before the window opened, so `contributed`, `irr` and
+/// `total_return` describe the whole run rather than this window and must not be read from here.
+fn score_window(report: &crate::metrics::BacktestReport, offset: usize) -> (usize, Metrics) {
+    let equity = &report.equity[offset.min(report.equity.len())..];
+    if equity.len() < 2 {
+        return (equity.len(), Metrics::default());
+    }
+    let opened = equity[0].time;
+    let trades: Vec<crate::model::Trade> = report
+        .trades
+        .iter()
+        .filter(|trade| trade.exit_time >= opened)
+        .copied()
+        .collect();
+    // Notional traded inside the window, derived from its trades — the portfolio's running total
+    // spans the whole run and would overstate turnover here.
+    let traded: f64 = trades
+        .iter()
+        .map(|t| t.qty * (t.entry_price + t.exit_price))
+        .sum();
+    (
+        equity.len(),
+        crate::metrics::compute_metrics(equity, &trades, traded),
+    )
 }
 
 /// Builds the provenance record for a run.
@@ -852,4 +1072,244 @@ fn parse_slippage(spec: &str) -> Result<Slippage> {
         "per-share" => Slippage::PerShare(value.parse().context("per-share value")?),
         other => bail!("unknown slippage {other:?}; use none|bps:X|per-share:X"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    // Everything below is the CLI's own parsing and wiring, tested without touching an archive.
+    // These are the specs a user types, so a silent misreading here would misprice or mis-size a
+    // whole run while every engine-level test stayed green.
+
+    #[test]
+    fn commission_specs_parse_to_the_right_model() {
+        assert!(matches!(
+            parse_commission("none").unwrap(),
+            Commission::None
+        ));
+        assert!(matches!(
+            parse_commission("per-share:0.005").unwrap(),
+            Commission::PerShare(v) if v == 0.005
+        ));
+        assert!(matches!(
+            parse_commission("per-trade:1").unwrap(),
+            Commission::PerTrade(v) if v == 1.0
+        ));
+        assert!(matches!(
+            parse_commission("percent:0.001").unwrap(),
+            Commission::Percent(v) if v == 0.001
+        ));
+    }
+
+    /// The IBKR Pro Tiered schedule, which is the one the example config ships.
+    #[test]
+    fn a_bounded_schedule_carries_its_floor_and_cap() {
+        let bounded = parse_commission("bounded:0.0035,0.35,0.01").unwrap();
+        let Commission::Bounded {
+            per_share,
+            min,
+            max_pct,
+        } = bounded
+        else {
+            panic!("expected a bounded schedule, got {bounded:?}");
+        };
+        assert_eq!((per_share, min, max_pct), (0.0035, 0.35, 0.01));
+        // A tiny order pays the floor, not the per-share rate.
+        assert_eq!(bounded.charge(10.0, 50.0), 0.35);
+        // The cap binds only when the per-share rate exceeds a percent of the price, which means
+        // low-priced stock: at 10c a share, 0.0035 per share is 3.5% of notional and gets cut to 1%.
+        assert_eq!(bounded.charge(100_000.0, 0.10), 0.01 * 100_000.0 * 0.10);
+        // At a normal price the per-share rate is nowhere near the cap.
+        assert_eq!(bounded.charge(100_000.0, 1.0), 350.0);
+    }
+
+    #[test]
+    fn malformed_cost_specs_are_refused_rather_than_defaulted() {
+        assert!(parse_commission("per-share").is_err(), "no value");
+        assert!(parse_commission("per-share:abc").is_err(), "not a number");
+        assert!(
+            parse_commission("bounded:0.005,1.00").is_err(),
+            "needs three numbers"
+        );
+        assert!(parse_commission("free").is_err(), "unknown kind");
+        assert!(parse_slippage("bps").is_err());
+        assert!(parse_slippage("percent:1").is_err());
+        assert!(matches!(parse_slippage("bps:2").unwrap(), Slippage::Bps(v) if v == 2.0));
+    }
+
+    /// A bare end date must mean the *whole* day. Resolving it to local midnight would silently
+    /// drop the final session from every run given a `--to`.
+    #[test]
+    fn a_bare_end_date_covers_the_whole_day() {
+        let tz = "America/New_York";
+        let start = parse_time("2024-03-15", tz, false).unwrap();
+        let end = parse_time("2024-03-15", tz, true).unwrap();
+        assert!(end > start);
+        assert_eq!(
+            end - start,
+            86_400 - 1,
+            "midnight to one second before the next"
+        );
+    }
+
+    #[test]
+    fn times_accept_an_instant_and_reject_nonsense() {
+        let tz = "America/New_York";
+        assert!(parse_time("2024-03-15T13:30:00Z", tz, false).is_ok());
+        assert!(parse_time("15/03/2024", tz, false).is_err());
+        assert!(parse_time("", tz, false).is_err());
+        assert!(parse_time("2024-03-15", "Not/AZone", false).is_err());
+    }
+
+    #[test]
+    fn strategy_specs_build_the_named_strategy() {
+        assert!(parse_strategy("buy-hold").is_ok());
+        assert!(parse_strategy("sma-cross:20,50").is_ok());
+        assert!(parse_strategy("sma-cross:20").is_err(), "needs two periods");
+        assert!(parse_strategy("sma-cross:a,b").is_err(), "not integers");
+        assert!(parse_strategy("moon-phase").is_err());
+    }
+
+    fn build(spec: &str, symbols: usize) -> Result<Box<dyn Strategy>> {
+        build_strategy(
+            spec,
+            symbols,
+            Rebalancer::default(),
+            "monthly",
+            "immediate",
+            "America/New_York",
+        )
+    }
+
+    #[test]
+    fn portfolio_strategies_build_over_a_panel() {
+        assert!(build("equal-weight", 5).is_ok());
+        assert!(build("signal-tilt:-dist:20:0.5", 5).is_ok());
+        assert!(build("signal-tilt:dist:20", 5).is_err(), "gain is missing");
+        assert!(
+            build("signal-tilt:nope:3:0.5", 5).is_err(),
+            "unknown signal"
+        );
+    }
+
+    /// Silently trading only the first symbol would be the worst outcome here: the run would look
+    /// successful and quietly ignore four fifths of the panel.
+    #[test]
+    fn a_single_symbol_strategy_refuses_a_panel() {
+        assert!(build("sma-cross:20,50", 1).is_ok());
+        let error = match build("sma-cross:20,50", 5) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a single-symbol strategy must refuse a five-symbol panel"),
+        };
+        assert!(error.contains("single symbol"), "{error}");
+        assert!(
+            error.contains("equal-weight"),
+            "the error should say what to use instead"
+        );
+    }
+
+    #[test]
+    fn bad_cadence_and_deployment_specs_are_refused() {
+        let rb = Rebalancer::default();
+        let tz = "America/New_York";
+        assert!(build_strategy("equal-weight", 3, rb, "fortnightly", "immediate", tz).is_err());
+        assert!(build_strategy("equal-weight", 3, rb, "monthly", "someday", tz).is_err());
+    }
+
+    fn holdout_args(confirmed: bool) -> RunArgs {
+        RunArgs {
+            config: PathBuf::from("x.toml"),
+            registry: None,
+            test: true,
+            i_am_burning_the_holdout: confirmed,
+        }
+    }
+
+    /// The holdout guard. `--test` alone must not spend it.
+    #[test]
+    fn the_holdout_needs_a_second_deliberate_flag() {
+        let mut experiment = Experiment::default();
+        experiment.period.test = Some(["2021-01-01".into(), "2021-12-31".into()]);
+
+        let error = holdout_args(false)
+            .burn_the_holdout(&experiment)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("spendable once"), "{error}");
+
+        assert!(
+            holdout_args(true)
+                .burn_the_holdout(&experiment)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn burning_a_holdout_that_was_never_defined_is_an_error() {
+        let error = holdout_args(true)
+            .burn_the_holdout(&Experiment::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[period] test"), "{error}");
+    }
+
+    #[test]
+    fn the_clap_wiring_accepts_every_subcommand() {
+        assert!(Cli::try_parse_from(["qtfwob", "backtest", "A.fwob", "1d", "buy-hold"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "qtfwob",
+                "backtest",
+                "A.fwob",
+                "B.fwob",
+                "1d",
+                "equal-weight"
+            ])
+            .is_ok(),
+            "several files make it a portfolio run"
+        );
+        assert!(Cli::try_parse_from(["qtfwob", "ic", "A.fwob", "--signal", "rsi:14"]).is_ok());
+        assert!(Cli::try_parse_from(["qtfwob", "run", "e.toml"]).is_ok());
+        assert!(Cli::try_parse_from(["qtfwob", "wf", "e.toml", "--train", "500"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["qtfwob", "backtest"]).is_err(),
+            "no tokens"
+        );
+        assert!(
+            Cli::try_parse_from(["qtfwob", "ic", "A.fwob"]).is_err(),
+            "--signal is required"
+        );
+        assert!(Cli::try_parse_from(["qtfwob", "nonsense"]).is_err());
+    }
+
+    /// Scoring a walk-forward window must not read the training bars that warmed it up.
+    #[test]
+    fn a_scored_window_starts_where_it_was_told_to() {
+        use crate::metrics::{BacktestReport, EquityPoint};
+
+        let equity: Vec<EquityPoint> = (0..10)
+            .map(|i| EquityPoint {
+                time: (i as u32 + 1) * 86_400,
+                equity: 1_000.0 + i as f64 * 10.0,
+                cash: 0.0,
+                position: 1.0,
+                flow: if i == 0 { 1_000.0 } else { 0.0 },
+            })
+            .collect();
+        let report = BacktestReport {
+            equity,
+            trades: Vec::new(),
+            metrics: Metrics::default(),
+        };
+
+        let (n, _) = score_window(&report, 6);
+        assert_eq!(n, 4, "only the bars from the offset onward are scored");
+
+        // An offset past the end must not panic; it yields nothing to score.
+        let (none, _) = score_window(&report, 99);
+        assert_eq!(none, 0);
+    }
 }

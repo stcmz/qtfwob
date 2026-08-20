@@ -103,6 +103,8 @@ qtfwob backtest AAPL.fwob 1d sma-cross:20,50 --capital 100000 --commission per-s
 qtfwob backtest AAPL.fwob 5m sma-cross:10,30 --slippage bps:1 --output run/ --report run/equity.png
 qtfwob backtest MSFT.fwob 1d buy-hold --capital 0 --deposit 1000 --every monthly
 qtfwob ic MSFT.fwob AAPL.fwob GOOGL.fwob --interval 1d --signal rsi:14 --horizons 1,5,20,60
+qtfwob run experiment.toml --registry runs/
+qtfwob wf experiment.toml --train 756 --test 252 --embargo 20
 ```
 
 Positional tokens are order-independent: one or more `.fwob` files, an interval (`1d`, `5m`, … —
@@ -356,6 +358,37 @@ run against an archive that has since grown is not silently compared against one
 bars. Append-only, never rewritten: a registry you can edit is one that can lose an inconvenient
 trial.
 
+### Walk-forward validation
+
+One backtest over one window says a rule worked once. `qtfwob wf` rolls it forward instead:
+
+```text
+qtfwob wf experiment.toml --train 756 --test 252 --embargo 20
+```
+
+Each split trains on `--train` bars and is scored on the `--test` bars that follow, with
+`--embargo` bars dropped between them. **Only the test window is scored** — the training bars run
+so indicators are warm, and their equity is discarded. Splits walk inside the `[period] train`
+window, so validating a strategy is never a back door to spending the holdout.
+
+Return-based metrics only. TWR, Sharpe and drawdown are meaningful on a sub-window; contributed
+capital, IRR and total return are not, because the capital arrived before the window opened.
+
+Read the consistency, not the mean. A high average carried by one split is what an overfit rule
+looks like from outside, which is why the summary reports the worst split and how many were
+positive alongside the average.
+
+### Spending the holdout
+
+`qtfwob run` uses the `train` window. Reaching the `test` window takes two flags:
+
+```text
+qtfwob run experiment.toml --test --i-am-burning-the-holdout
+```
+
+The second one is long and ugly on purpose. A holdout is spendable exactly once, and it is usually
+spent by an absent-minded rerun rather than by a decision.
+
 ### Validation
 
 `qtfwob::validate` provides the splitting and discounting the rest of the tooling is meant to feed:
@@ -424,7 +457,9 @@ The engine is a library first; the CLI is a thin shell. `Backtest::new(capital, 
 &mut strategy)` returns `Result<BacktestReport { equity, trades, metrics }>`; `Backtest::funded`
 takes a `FundingSchedule` instead of a lump. See the modules `model`, `strategy`, `execution`,
 `portfolio`, `engine`, `funding`, `metrics`, `feed`, `universe`, `persist`, `report`, `sweep`,
-`alloc`, `deploy`, `config`, `registry`, and — independent of the engine — `signal` and `ic`.
+`alloc`, `deploy`, `config`, `registry`, `validate`, and — independent of the engine — `signal`
+and `ic`. Sweeps run in parallel via rayon and are sorted after collection, so the leaderboard is
+identical regardless of completion order.
 
 ## Install
 
@@ -451,9 +486,8 @@ git config core.hooksPath .githooks
 
 ## Roadmap
 
-Walk-forward validation with purging, embargo, and deflated Sharpe sourced from the registry's trial
-count; parallel sweeps. Then: live broker / real-time portfolio (behind the
-`Account` / `ExecutionModel` traits), borrow / financing costs, latency models.
+Live broker / real-time portfolio (behind the `Account` / `ExecutionModel` traits), borrow /
+financing costs, latency models, and weights that can express a short.
 
 ## Release
 

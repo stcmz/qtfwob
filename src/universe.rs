@@ -187,6 +187,34 @@ impl Panel {
             .map(|s| self.mark(s, t))
             .collect()
     }
+
+    /// A panel restricted to `range` of this one's calendar.
+    ///
+    /// Used to score a walk-forward split out of sample. Symbols keep only the bars that fall
+    /// inside the window, so a symbol that never traded in it drops out of the calendar entirely
+    /// rather than lingering as a column of `None`.
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Result<Self> {
+        if range.start >= range.end || range.end > self.times.len() {
+            bail!(
+                "slice {}..{} is not inside a panel of {} bars",
+                range.start,
+                range.end,
+                self.times.len()
+            );
+        }
+        let first = self.times[range.start];
+        let last = self.times[range.end - 1];
+        let history: Vec<Vec<Bar>> = (0..self.len() as SymbolId)
+            .map(|s| {
+                self.series(s)
+                    .iter()
+                    .filter(|bar| bar.time >= first && bar.time <= last)
+                    .copied()
+                    .collect()
+            })
+            .collect();
+        Self::from_series(self.symbols.clone(), history)
+    }
 }
 
 #[cfg(test)]
@@ -290,5 +318,50 @@ mod tests {
             Panel::from_series(vec!["A".into()], vec![vec![bar(1, 1.0), bar(1, 2.0)]]).is_err(),
             "duplicate timestamps"
         );
+    }
+
+    #[test]
+    fn a_slice_keeps_only_the_bars_inside_its_window() {
+        let a: Vec<Bar> = (1..=10).map(|i| bar(i, i as f64)).collect();
+        let b: Vec<Bar> = (1..=10).map(|i| bar(i, 100.0 - i as f64)).collect();
+        let panel = Panel::from_series(vec!["A".into(), "B".into()], vec![a, b]).unwrap();
+
+        let sliced = panel.slice(3..7).unwrap();
+        assert_eq!(sliced.bars(), 4);
+        assert_eq!(sliced.times(), &[4, 5, 6, 7]);
+        assert_eq!(sliced.symbols(), panel.symbols());
+        assert_eq!(sliced.mark(0, 0), Some(4.0), "the window's first close");
+    }
+
+    /// A symbol absent from the window must not linger as an all-`None` column: it would be
+    /// counted in an equal-weight target and strand its share of the book in cash.
+    #[test]
+    fn a_symbol_that_never_traded_in_the_window_drops_out() {
+        let early = vec![bar(1, 5.0), bar(2, 6.0)];
+        let late: Vec<Bar> = (1..=8).map(|i| bar(i, i as f64)).collect();
+        let panel =
+            Panel::from_series(vec!["EARLY".into(), "LATE".into()], vec![early, late]).unwrap();
+
+        let sliced = panel.slice(4..8).unwrap();
+        assert_eq!(sliced.bars(), 4);
+        assert!(
+            (0..sliced.bars()).all(|t| sliced.bar(0, t).is_none()),
+            "EARLY has no bar anywhere in this window"
+        );
+        assert!(sliced.bar(1, 0).is_some(), "LATE still trades");
+    }
+
+    #[test]
+    fn an_out_of_bounds_slice_is_refused_rather_than_clamped() {
+        let panel = Panel::from_series(
+            vec!["A".into()],
+            vec![(1..=5).map(|i| bar(i, 1.0)).collect()],
+        )
+        .unwrap();
+        assert!(panel.slice(0..99).is_err(), "past the end");
+        assert!(panel.slice(3..3).is_err(), "empty");
+        // Built rather than written as a literal: `4..2` is a clippy error on sight.
+        let inverted = std::ops::Range { start: 4, end: 2 };
+        assert!(panel.slice(inverted).is_err(), "inverted");
     }
 }
