@@ -26,7 +26,7 @@ use crate::universe::Panel;
 use crate::validate;
 
 #[derive(Parser)]
-#[command(name = "qtfwob", version)]
+#[command(name = "qtfwob", bin_name = "qtfwob", version)]
 #[command(about = "Backtest trading strategies over FWOB market data")]
 pub struct Cli {
     #[command(subcommand)]
@@ -162,29 +162,7 @@ Tokens (any order), matching mdfwob:
   rth:       restrict to regular trading hours (default: extended)
   range:     START..END, either side optional, e.g. 2024-01-01..2026-01-01 or ..2026-01-01
   strategy:  single-symbol   buy-hold | sma-cross:FAST,SLOW
-             portfolio       equal-weight | signal-tilt:SIGNAL:GAIN
-
-Options:
-  --capital N            lump sum on the first bar (default 100000)
-  --deposit N --every P  recurring contribution; P = weekly|monthly|quarterly|yearly
-  --commission SPEC      none | per-share:X | per-trade:X | percent:X
-                         bounded:PER_SHARE,MIN,MAX_PCT  (a real broker schedule)
-  --slippage SPEC        none | bps:X | per-share:X
-  --fractional           allow fractional shares (default: whole shares)
-  --rebalance SPEC       always | bars:N | weekly | monthly (default) | quarterly | yearly
-  --band F               no-trade band as a fraction of equity (default 0.02)
-  --max-turnover F       cap on traded value per rebalance (default 1.0)
-  --cash-first           sell only what cash cannot cover; pairs with --band
-  --deploy SPEC          immediate (default) | linear:BARS | gated:SIGNAL:THRESHOLD
-  --use-rth              same as the `rth` token
-  --session HH:MM-HH:MM  override the session window
-  --tz IANA              timezone the session is expressed in
-  --adjust MODE          raw | split-only (default) | total-return
-  --actions FILE.toml    corporate actions ([actions] table)
-  --start D --end D      override either side of a START..END token
-  --registry DIR         append this run to DIR/runs.jsonl
-  --test                 with a config, run its test window (needs --i-am-burning-the-holdout)
-  --no-sidecar           resample from source, ignoring any .bars.fwob")]
+             portfolio       equal-weight | signal-tilt:SIGNAL:GAIN")]
 struct BacktestArgs {
     /// One or more FWOB files, an optional interval token, and a strategy token (see below).
     #[arg(value_name = "TOKEN", num_args = 1.., required = true)]
@@ -198,7 +176,8 @@ struct BacktestArgs {
     /// How often `--deposit` lands: weekly | monthly | quarterly | yearly.
     #[arg(long)]
     every: Option<String>,
-    /// Commission model: none | per-share:X | per-trade:X | percent:X.
+    /// Commission model: none | per-share:X | per-trade:X | percent:X |
+    /// bounded:PER_SHARE,MIN,MAX_PCT (a real broker schedule).
     #[arg(long, default_value = "none")]
     commission: String,
     /// Slippage model: none | bps:X | per-share:X.
