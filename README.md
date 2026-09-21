@@ -99,19 +99,19 @@ logic cannot reach forward even by accident.
 ## Usage
 
 ```text
-qtfwob backtest AAPL.fwob 1d sma-cross:20,50 --capital 100000 --commission per-share:0.005
+qtfwob backtest AAPL.fwob 1d rth sma-cross:20,50 --capital 100000 --commission per-share:0.005
 qtfwob backtest AAPL.fwob 5m sma-cross:10,30 --slippage bps:1 --output run/ --report run/equity.png
-qtfwob backtest MSFT.fwob 1d buy-hold --capital 0 --deposit 1000 --every monthly
-qtfwob ic MSFT.fwob AAPL.fwob GOOGL.fwob --interval 1d --signal rsi:14 --horizons 1,5,20,60
+qtfwob backtest MSFT.fwob 1d 2016-08-08..2026-08-06 buy-hold --capital 0 --deposit 1000 --every monthly
+qtfwob ic MSFT.fwob AAPL.fwob GOOGL.fwob 1d rth --signal rsi:14 --horizons 1,5,20,60
 qtfwob run experiment.toml --registry runs/
 qtfwob wf experiment.toml --train 756 --test 252 --embargo 20
 ```
 
-Positional tokens are order-independent: one or more `.fwob` files, an interval (`1d`, `5m`, … —
-required for a tick file, ignored for a bar file), and a strategy. A tick file is resampled to the
-interval; a bar file is used as-is. Single-symbol strategies are `buy-hold` and
-`sma-cross:FAST,SLOW`; several files make it a portfolio run, which takes `equal-weight` or
-`signal-tilt:SIGNAL:GAIN` instead.
+Positional tokens are order-independent and match mdfwob: one or more `.fwob` files, an interval
+(`1d`, `5m`, … — required for a tick file, ignored for a bar file), an optional `rth` token, an
+optional `START..END` range (either side may be omitted), and a strategy. Single-symbol strategies
+are `buy-hold` and `sma-cross:FAST,SLOW`; several files make it a portfolio run, taking
+`equal-weight` or `signal-tilt:SIGNAL:GAIN` instead.
 
 Options:
 
@@ -129,12 +129,12 @@ Options:
 --deploy SPEC          immediate (default) | linear:BARS | gated:SIGNAL:THRESHOLD
 --output DIR           write <symbol>.trades.fwob and <symbol>.equity.fwob
 --report FILE.png      write an equity + drawdown chart over the price candles
---extended             include pre/post-market (default: regular hours only)
+--use-rth              regular trading hours only (default: extended); same as the `rth` token
 --session HH:MM-HH:MM  override the session window
 --tz IANA              timezone the session is expressed in
 --adjust MODE          raw | split-only (default) | total-return
 --actions FILE.toml    corporate actions ([actions] table)
---from DATE --to DATE  backtest window (YYYY-MM-DD, both inclusive)
+--start D --end D      override either side of a START..END token
 --no-sidecar           resample from source, ignoring any .bars.fwob
 ```
 
@@ -195,9 +195,16 @@ records what actually moved — so the metrics always reconcile with the account
 
 ## Sessions, splits, and sidecars
 
-Bars are built over **regular trading hours by default**. Pre/post-market prints
-are thin and distort the range — for MSFT on 2026-08-03, extended hours widen the
-low from $423.64 to $379.83 — so including them is opt-in via `--extended`.
+Bars are built over **extended hours by default**, and the positional `rth` token
+(or `--use-rth`) narrows them to regular trading hours. This mirrors mdfwob
+exactly, where `rth` is likewise opt-in.
+
+Matching matters more than the choice itself. Pre/post-market prints are thin and
+distort the range — for MSFT on 2026-08-03 they widen the low from $423.64 to
+$379.83 — which is a fine reason to pass `rth`, but not a reason for the two tools
+to disagree about the default. The sidecar filename records `rth` or `ext`, so a
+qtfwob that defaulted the other way asks for a sidecar an `ext` archive does not
+have, and silently resamples from ticks on every run.
 
 Stored prices are raw trade prints, so **splits are corrected on read** from an
 `[actions]` table (see the mdfwob README). AAPL's 2020 4-for-1 otherwise reads as

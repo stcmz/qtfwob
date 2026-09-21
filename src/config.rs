@@ -52,7 +52,8 @@ impl Default for DataConfig {
             root: PathBuf::from("."),
             symbols: Vec::new(),
             interval: Some("1d".into()),
-            use_rth: true,
+            // Extended by default, as in mdfwob; `use_rth = true` narrows to regular hours.
+            use_rth: false,
             tz: mdfwob_core::analysis::config::DEFAULT_TZ.into(),
             // Never default to raw: unadjusted prices turn a 4:1 split into a -75% day, and a
             // silent default is exactly how that gets mistaken for a crash.

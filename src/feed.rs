@@ -46,14 +46,19 @@ pub struct FeedOptions {
 }
 
 impl Default for FeedOptions {
-    /// Regular trading hours on the default exchange timezone — the sane research default, since
-    /// pre/post-market prints are thin and price-distorting.
+    /// Extended hours on the default exchange timezone, matching `mdfwob`, where regular hours are
+    /// opt-in via the `rth` token.
+    ///
+    /// Thin pre/post-market prints are a real hazard, but silently narrowing the session is the
+    /// worse one: the sidecar filename records `rth` or `ext`, so defaulting the two layers
+    /// differently makes qtfwob request a sidecar the archive does not have and resample from
+    /// ticks on every run — slow, and invisible.
     fn default() -> Self {
         Self {
             interval: None,
             tz: DEFAULT_TZ.to_string(),
             hours: None,
-            use_rth: true,
+            use_rth: false,
             fill: false,
             start: None,
             end: None,

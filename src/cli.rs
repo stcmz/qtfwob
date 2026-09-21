@@ -63,9 +63,14 @@ impl Cli {
 /// silently be studying two different assets.
 #[derive(Args)]
 struct FeedArgs {
-    /// Include pre/post-market activity (default: regular trading hours only).
-    #[arg(long)]
-    extended: bool,
+    /// Restrict to regular trading hours (default: include pre/post-market).
+    ///
+    /// Matches `mdfwob`, where extended hours are the default and `rth` narrows it. The sidecar
+    /// filename encodes this choice, so a qtfwob that defaulted the other way would ask for an
+    /// `<SYM>.<INTERVAL>.rth.bars.fwob` that a `.ext.` archive does not have — and silently
+    /// resample every run from ticks instead.
+    #[arg(long = "use-rth")]
+    use_rth: bool,
     /// Session window as HH:MM-HH:MM, overriding the regular/extended default.
     #[arg(long)]
     session: Option<String>,
@@ -84,16 +89,24 @@ struct FeedArgs {
     /// Ignore any materialized `<symbol>.<interval>.bars.fwob` and resample from the source.
     #[arg(long)]
     no_sidecar: bool,
-    /// Start of the window: `YYYY-MM-DD` (inclusive) or an RFC3339 instant.
+    /// Window start: `YYYY-MM-DD` or an RFC3339 instant. Overrides a `START..END` token's start.
     #[arg(long)]
-    from: Option<String>,
-    /// End of the window: `YYYY-MM-DD` (inclusive, whole day) or an RFC3339 instant.
+    start: Option<String>,
+    /// Window end (a bare date covers the whole local day). Overrides a `START..END` token's end.
     #[arg(long)]
-    to: Option<String>,
+    end: Option<String>,
 }
 
 impl FeedArgs {
-    fn resolve(&self, interval: Option<Interval>) -> Result<FeedOptions> {
+    /// `rth_token` is the positional `rth` token, which turns regular-hours filtering on exactly
+    /// as the flag does — mirroring `mdfwob`, where either spelling works and neither is required.
+    /// `range` is a positional `START..END` token; the flags override either side of it.
+    fn resolve(
+        &self,
+        interval: Option<Interval>,
+        rth_token: bool,
+        range: (Option<String>, Option<String>),
+    ) -> Result<FeedOptions> {
         let adjust = AdjustmentMode::from_token(&self.adjust).with_context(|| {
             format!(
                 "unknown --adjust {:?}; expected raw, split-only, or total-return",
@@ -110,26 +123,29 @@ impl FeedArgs {
                 "no corporate actions loaded; pass --actions FILE.toml if this symbol has splits"
             );
         }
+        // A flag wins over the token's corresponding side, as in mdfwob.
         let start = self
-            .from
-            .as_deref()
-            .map(|text| parse_time(text, &self.tz, false))
+            .start
+            .clone()
+            .or(range.0)
+            .map(|text| parse_time(&text, &self.tz, false))
             .transpose()?;
         let end = self
-            .to
-            .as_deref()
-            .map(|text| parse_time(text, &self.tz, true))
+            .end
+            .clone()
+            .or(range.1)
+            .map(|text| parse_time(&text, &self.tz, true))
             .transpose()?;
         if let (Some(start), Some(end)) = (start, end)
             && start > end
         {
-            bail!("--from is after --to");
+            bail!("the window starts after it ends");
         }
         Ok(FeedOptions {
             interval,
             tz: self.tz.clone(),
             hours: self.session.clone(),
-            use_rth: !self.extended,
+            use_rth: self.use_rth || rth_token,
             fill: self.fill,
             start,
             end,
@@ -141,10 +157,14 @@ impl FeedArgs {
 }
 
 #[derive(Args)]
-#[command(override_usage = "qtfwob backtest PATH... [INTERVAL] STRATEGY [OPTIONS]")]
-#[command(after_help = "Tokens (any order):
+#[command(
+    override_usage = "qtfwob backtest PATH... [INTERVAL] [rth] [START..END] STRATEGY [OPTIONS]"
+)]
+#[command(after_help = "Tokens (any order), matching mdfwob:
   paths:     one or more .fwob files; several make it a portfolio run
   interval:  1s 5m 1h 1d ...   (required for a tick file; ignored for a bar file)
+  rth:       restrict to regular trading hours (default: extended)
+  range:     START..END, either side optional, e.g. 2024-01-01..2026-01-01 or ..2026-01-01
   strategy:  single-symbol   buy-hold | sma-cross:FAST,SLOW
              portfolio       equal-weight | signal-tilt:SIGNAL:GAIN
 
@@ -160,12 +180,12 @@ Options:
   --max-turnover F       cap on traded value per rebalance (default 1.0)
   --cash-first           sell only what cash cannot cover; pairs with --band
   --deploy SPEC          immediate (default) | linear:BARS | gated:SIGNAL:THRESHOLD
-  --extended             include pre/post-market (default: regular hours only)
+  --use-rth              same as the `rth` token
   --session HH:MM-HH:MM  override the session window
   --tz IANA              timezone the session is expressed in
   --adjust MODE          raw | split-only (default) | total-return
   --actions FILE.toml    corporate actions ([actions] table)
-  --from DATE --to DATE  backtest window (YYYY-MM-DD, both inclusive)
+  --start D --end D      override either side of a START..END token
   --no-sidecar           resample from source, ignoring any .bars.fwob")]
 struct BacktestArgs {
     /// One or more FWOB files, an optional interval token, and a strategy token (see below).
@@ -223,6 +243,87 @@ struct BacktestArgs {
     feed: FeedArgs,
 }
 
+/// The positional `rth` token, mirroring `mdfwob`. Either this or `--use-rth` turns regular-hours
+/// filtering on; neither is required, because extended hours are the default in both tools.
+const RTH_TOKEN: &str = "rth";
+
+/// Whether a string is shaped like a time bound, so a range token can be told from a path.
+fn looks_like_bound(value: &str) -> bool {
+    value.parse::<jiff::Timestamp>().is_ok()
+        || value.parse::<jiff::civil::DateTime>().is_ok()
+        || value.parse::<jiff::civil::Date>().is_ok()
+}
+
+/// Parses a `START..END` token, either side optional (`2024-01-01..2026-01-01`, `..2026-01-01`).
+///
+/// Returns `None` when the token is not range-shaped, so it falls through to path handling — a
+/// relative path like `..\AAPL.fwob` must not be mistaken for an open-ended range. Mirrors
+/// `mdfwob`'s parser; the duplication is deliberate for now, since mdfwob keeps this private to
+/// its binary rather than in `mdfwob-core` where a consumer could share it.
+fn parse_range_token(token: &str) -> Option<(Option<String>, Option<String>)> {
+    let (lhs, rhs) = token.split_once("..")?;
+    if lhs.is_empty() && rhs.is_empty() {
+        return None;
+    }
+    if !lhs.is_empty() && !looks_like_bound(lhs) {
+        return None;
+    }
+    if !rhs.is_empty() && !looks_like_bound(rhs) {
+        return None;
+    }
+    Some((
+        (!lhs.is_empty()).then(|| lhs.to_owned()),
+        (!rhs.is_empty()).then(|| rhs.to_owned()),
+    ))
+}
+
+/// Free-form positional tokens, sorted into what they are.
+///
+/// One grammar for every subcommand that takes tokens, so `rth` and `START..END` cannot mean
+/// different things in `backtest` and `ic`. Anything unrecognized lands in `leftover` for the
+/// caller to interpret — a strategy spec, for instance.
+#[derive(Default)]
+struct Tokens {
+    paths: Vec<PathBuf>,
+    interval: Option<Interval>,
+    rth: bool,
+    range: (Option<String>, Option<String>),
+    leftover: Vec<String>,
+}
+
+impl Tokens {
+    fn classify(tokens: &[String]) -> Result<Self> {
+        let mut out = Self::default();
+        for token in tokens {
+            // Paths are tested first so a relative path like `..\AAPL.fwob` cannot be read as an
+            // open-ended range.
+            if token.ends_with(".fwob") || Path::new(token).exists() {
+                out.paths.push(PathBuf::from(token));
+            } else if token == RTH_TOKEN {
+                out.rth = true;
+            } else if let Some(parsed) = parse_range_token(token) {
+                out.range = parsed;
+            } else if let Some(parsed) = Interval::parse(token) {
+                out.interval = Some(parsed?);
+            } else {
+                out.leftover.push(token.clone());
+            }
+        }
+        if out.paths.is_empty() {
+            bail!("at least one FWOB file is required");
+        }
+        Ok(out)
+    }
+
+    /// Refuses any token the grammar could not place, for subcommands that expect none left over.
+    fn expect_no_leftover(self) -> Result<Self> {
+        if let Some(unknown) = self.leftover.first() {
+            bail!("unrecognized token {unknown:?}");
+        }
+        Ok(self)
+    }
+}
+
 /// Resolves `YYYY-MM-DD` or an RFC3339 instant to an epoch second.
 ///
 /// A bare date is local midnight in `tz`; as an `end` it means the *whole* day, so it resolves to
@@ -254,24 +355,17 @@ fn parse_time(text: &str, tz: &str, end: bool) -> Result<u32> {
 
 impl BacktestArgs {
     fn run(self) -> Result<()> {
-        let mut interval = None;
-        let mut strategy_spec = None;
-        let mut paths: Vec<PathBuf> = Vec::new();
-        for token in &self.tokens {
-            // A path is recognized by being one — an extension or an entry on disk — so files,
-            // the interval, and the strategy can be given in any order.
-            if token.ends_with(".fwob") || Path::new(token).exists() {
-                paths.push(PathBuf::from(token));
-            } else if let Some(parsed) = Interval::parse(token) {
-                interval = Some(parsed?);
-            } else if strategy_spec.replace(token.clone()).is_some() {
-                bail!("more than one strategy token given");
-            }
+        // Whatever the shared grammar cannot place is the strategy spec.
+        let mut tokens = Tokens::classify(&self.tokens)?;
+        if tokens.leftover.len() > 1 {
+            bail!("more than one strategy token given: {:?}", tokens.leftover);
         }
-        if paths.is_empty() {
-            bail!("at least one FWOB file is required");
-        }
-        let spec = strategy_spec.context("a strategy is required, e.g. sma-cross:20,50")?;
+        let spec = tokens
+            .leftover
+            .pop()
+            .context("a strategy is required, e.g. sma-cross:20,50")?;
+        let (paths, interval, rth_token, range) =
+            (tokens.paths, tokens.interval, tokens.rth, tokens.range);
         let exec = SimExecution::new(
             parse_commission(&self.commission)?,
             parse_slippage(&self.slippage)?,
@@ -282,7 +376,7 @@ impl BacktestArgs {
             Lot::default()
         });
 
-        let feed = self.feed.resolve(interval)?;
+        let feed = self.feed.resolve(interval, rth_token, range)?;
         let panel = Panel::load(&paths, &feed)?;
         let label = panel.symbols().join(", ");
         let funding = self.funding(panel.times())?;
@@ -462,16 +556,16 @@ Reading the output:
   0.03 is a real edge, and anything past ~0.15 is more likely a bug. The t-stat
   is optimistic at long horizons, where overlapping windows share bars.")]
 struct IcArgs {
-    /// One or more tick or bar FWOB files.
-    #[arg(value_name = "PATH", required = true)]
-    paths: Vec<PathBuf>,
+    /// FWOB files, an optional interval, an optional `rth` token, and an optional `START..END`.
+    #[arg(value_name = "TOKEN", num_args = 1.., required = true)]
+    tokens: Vec<String>,
     /// Signal to score, e.g. `rsi:14`, `mom:20`, `-dist:50`.
     #[arg(long)]
     signal: String,
     /// Forward-return horizons in bars.
     #[arg(long, default_value = "1,5,20,60", value_delimiter = ',')]
     horizons: Vec<usize>,
-    /// Bar interval, e.g. `1d` (required for tick files, ignored for bar files).
+    /// Bar interval, e.g. `1d`. Also accepted as a positional token.
     #[arg(long)]
     interval: Option<String>,
     #[command(flatten)]
@@ -484,15 +578,16 @@ impl IcArgs {
             bail!("a horizon of 0 bars has no forward return to correlate against");
         }
         let signal = parse_signal(&self.signal)?;
+        let tokens = Tokens::classify(&self.tokens)?.expect_no_leftover()?;
         let interval = match &self.interval {
             Some(token) => Some(
                 Interval::parse(token)
                     .with_context(|| format!("unknown --interval {token:?}"))??,
             ),
-            None => None,
+            None => tokens.interval,
         };
-        let feed = self.feed.resolve(interval)?;
-        let panel = Panel::load(&self.paths, &feed)?;
+        let feed = self.feed.resolve(interval, tokens.rth, tokens.range)?;
+        let panel = Panel::load(&tokens.paths, &feed)?;
 
         println!("signal   {}", signal.name());
         println!("bars     {}   symbols {}", panel.bars(), panel.len());
@@ -1077,6 +1172,7 @@ fn parse_slippage(spec: &str) -> Result<Slippage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed::FeedOptions;
     use clap::Parser;
 
     // Everything below is the CLI's own parsing and wiring, tested without touching an archive.
@@ -1311,5 +1407,176 @@ mod tests {
         // An offset past the end must not panic; it yields nothing to score.
         let (none, _) = score_window(&report, 99);
         assert_eq!(none, 0);
+    }
+
+    /// A `FeedArgs` with every flag at its clap default, for exercising `resolve` directly.
+    fn feed_args(use_rth: bool, start: Option<&str>, end: Option<&str>) -> FeedArgs {
+        FeedArgs {
+            use_rth,
+            session: None,
+            tz: "America/New_York".into(),
+            fill: false,
+            adjust: "raw".into(),
+            actions: None,
+            no_sidecar: false,
+            start: start.map(str::to_string),
+            end: end.map(str::to_string),
+        }
+    }
+
+    /// Extended hours are the default, matching mdfwob, where `rth` narrows. Pinned because the
+    /// sidecar filename encodes the choice: defaulting the two tools differently makes qtfwob ask
+    /// for a sidecar the archive does not have and resample from ticks on every run.
+    #[test]
+    fn extended_hours_are_the_default_and_rth_narrows() {
+        let args = feed_args(false, None, None);
+        assert!(
+            !args.resolve(None, false, (None, None)).unwrap().use_rth,
+            "extended is the default"
+        );
+        assert!(
+            args.resolve(None, true, (None, None)).unwrap().use_rth,
+            "the positional `rth` token narrows to regular hours"
+        );
+        assert!(
+            feed_args(true, None, None)
+                .resolve(None, false, (None, None))
+                .unwrap()
+                .use_rth,
+            "the flag is the other spelling of the same thing"
+        );
+    }
+
+    #[test]
+    fn the_feed_default_is_extended_too() {
+        assert!(
+            !FeedOptions::default().use_rth,
+            "library and CLI defaults must agree, or a config and a command line diverge"
+        );
+        assert!(!crate::config::DataConfig::default().use_rth);
+    }
+
+    #[test]
+    fn a_range_token_parses_either_side() {
+        assert_eq!(
+            parse_range_token("2024-01-01..2026-01-01"),
+            Some((Some("2024-01-01".into()), Some("2026-01-01".into())))
+        );
+        assert_eq!(
+            parse_range_token("..2026-01-01"),
+            Some((None, Some("2026-01-01".into())))
+        );
+        assert_eq!(
+            parse_range_token("2024-01-01.."),
+            Some((Some("2024-01-01".into()), None))
+        );
+        assert_eq!(
+            parse_range_token("2024-01-01T12:00:00Z..")
+                .unwrap()
+                .0
+                .unwrap(),
+            "2024-01-01T12:00:00Z"
+        );
+    }
+
+    /// The guard that keeps a relative path from being read as an open-ended range.
+    #[test]
+    fn a_relative_path_is_not_a_range() {
+        assert_eq!(parse_range_token("../AAPL.fwob"), None);
+        assert_eq!(parse_range_token("..\\AAPL.fwob"), None);
+        assert_eq!(parse_range_token(".."), None);
+        assert_eq!(parse_range_token("sma-cross:20,50"), None);
+        assert_eq!(parse_range_token("1d"), None);
+    }
+
+    #[test]
+    fn a_range_token_sets_the_window_and_flags_override_it() {
+        let tz = "America/New_York";
+        let token = (
+            Some("2024-01-01".to_string()),
+            Some("2024-12-31".to_string()),
+        );
+
+        let from_token = feed_args(false, None, None)
+            .resolve(None, false, token.clone())
+            .unwrap();
+        assert_eq!(
+            from_token.start,
+            Some(parse_time("2024-01-01", tz, false).unwrap())
+        );
+        assert_eq!(
+            from_token.end,
+            Some(parse_time("2024-12-31", tz, true).unwrap())
+        );
+
+        // `--start` wins over the token's start, and leaves its end alone.
+        let overridden = feed_args(false, Some("2024-06-01"), None)
+            .resolve(None, false, token)
+            .unwrap();
+        assert_eq!(
+            overridden.start,
+            Some(parse_time("2024-06-01", tz, false).unwrap())
+        );
+        assert_eq!(
+            overridden.end,
+            Some(parse_time("2024-12-31", tz, true).unwrap())
+        );
+    }
+
+    #[test]
+    fn an_inverted_window_is_refused() {
+        let backwards = (
+            Some("2026-01-01".to_string()),
+            Some("2024-01-01".to_string()),
+        );
+        assert!(
+            feed_args(false, None, None)
+                .resolve(None, false, backwards)
+                .is_err()
+        );
+    }
+
+    /// One grammar for every subcommand that takes tokens, in any order.
+    #[test]
+    fn tokens_classify_in_any_order() {
+        let tokens: Vec<String> = [
+            "sma-cross:20,50",
+            "A.fwob",
+            "rth",
+            "1d",
+            "2024-01-01..2026-01-01",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let t = Tokens::classify(&tokens).unwrap();
+        let (paths, interval, rth, range, leftover) =
+            (t.paths, t.interval, t.rth, t.range, t.leftover);
+        assert_eq!(paths.len(), 1);
+        assert!(interval.is_some());
+        assert!(rth);
+        assert_eq!(range.0.as_deref(), Some("2024-01-01"));
+        assert_eq!(leftover, vec!["sma-cross:20,50".to_string()]);
+    }
+
+    #[test]
+    fn the_token_grammar_is_shared_by_backtest_and_ic() {
+        assert!(
+            Cli::try_parse_from(["qtfwob", "backtest", "A.fwob", "1d", "rth", "buy-hold"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "qtfwob",
+                "ic",
+                "A.fwob",
+                "1d",
+                "rth",
+                "2024-01-01..2026-01-01",
+                "--signal",
+                "rsi:14"
+            ])
+            .is_ok(),
+            "ic takes the same tokens, not a different dialect"
+        );
     }
 }

@@ -57,6 +57,11 @@ fn feed() -> FeedOptions {
         end: Some(et_midnight(2026, 8, 7) - 1),
         adjust: AdjustmentMode::SplitOnly,
         actions: actions(),
+        // Stated, never inherited. The reference numbers came from an independent implementation
+        // over *regular-hours* daily bars, so this test must pin the session it means — leaving it
+        // to the default would silently re-point the cross-check at different bars the day that
+        // default changes, which is exactly what happened when it did.
+        use_rth: true,
         ..Default::default()
     }
 }
