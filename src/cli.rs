@@ -716,8 +716,13 @@ fn print_report(label: &str, report: &crate::metrics::BacktestReport) {
     let m = &report.metrics;
     println!("symbol            {label}");
     println!("bars              {}", report.equity.len());
-    println!("trades            {}", m.num_trades);
-    println!("win rate          {:.1}%", m.win_rate * 100.0);
+    println!("fills             {}", m.num_fills);
+    println!("closed trades     {}", m.num_trades);
+    // A rate over nothing is not zero. Printing 0% for a still-open position reads as total loss.
+    match m.num_trades {
+        0 => println!("win rate          n/a (nothing closed yet)"),
+        _ => println!("win rate          {:.1}%", m.win_rate * 100.0),
+    }
     println!("contributed       {:.2}", m.contributed);
     println!("end equity        {:.2}", m.end_equity);
     println!("total return      {:.2}%", m.total_return * 100.0);
@@ -1054,7 +1059,7 @@ fn score_window(report: &crate::metrics::BacktestReport, offset: usize) -> (usiz
         .sum();
     (
         equity.len(),
-        crate::metrics::compute_metrics(equity, &trades, traded),
+        crate::metrics::compute_metrics(equity, &trades, traded, trades.len()),
     )
 }
 

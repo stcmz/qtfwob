@@ -31,6 +31,10 @@ pub struct Portfolio {
     trades: Vec<Trade>,
     /// Sum of |notional| traded, for turnover.
     traded_notional: f64,
+    /// Executions applied. A position opened and never closed still had a fill, which is why this
+    /// is counted apart from the closed-trade list — reporting only closed trades makes a fully
+    /// invested buy-and-hold look as though it never traded at all.
+    fills: usize,
     /// Total deposited (positive) net of withdrawals.
     contributed: f64,
 }
@@ -43,8 +47,14 @@ impl Portfolio {
             realized: 0.0,
             trades: Vec::new(),
             traded_notional: 0.0,
+            fills: 0,
             contributed: starting_cash,
         }
+    }
+
+    /// How many executions were applied, opened-and-still-held ones included.
+    pub fn fills(&self) -> usize {
+        self.fills
     }
 
     pub fn trades(&self) -> &[Trade] {
@@ -83,6 +93,7 @@ impl Portfolio {
         self.cash -= delta * fill.price;
         self.cash -= fill.commission;
         self.traded_notional += fill.qty * fill.price;
+        self.fills += 1;
 
         let slot = &mut self.open[fill.symbol as usize];
         let old = slot.position.qty;
@@ -311,5 +322,20 @@ mod tests {
         // A withdrawal cannot overdraw into an implicit loan.
         assert_eq!(pf.withdraw(10_000.0), 1_300.0);
         assert_eq!(pf.cash(), 0.0);
+    }
+
+    /// A buy is an execution even when nothing has been sold. Counting only closed round trips made
+    /// a fully invested buy-and-hold report "0 trades", which reads as "never traded".
+    #[test]
+    fn an_open_position_still_counts_its_fill() {
+        let mut p = Portfolio::new(1_000.0, 1);
+        assert_eq!(p.fills(), 0);
+        p.apply(&fill(1, Side::Long, 10.0, 50.0));
+        assert_eq!(p.fills(), 1, "the buy happened");
+        assert!(p.trades().is_empty(), "but nothing has closed");
+
+        p.apply(&fill(2, Side::Short, 10.0, 60.0));
+        assert_eq!(p.fills(), 2);
+        assert_eq!(p.trades().len(), 1, "now the round trip is closed");
     }
 }

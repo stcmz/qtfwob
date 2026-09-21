@@ -131,7 +131,12 @@ impl Backtest {
             }
         }
 
-        let metrics = compute_metrics(&equity, portfolio.trades(), portfolio.traded_notional());
+        let metrics = compute_metrics(
+            &equity,
+            portfolio.trades(),
+            portfolio.traded_notional(),
+            portfolio.fills(),
+        );
         Ok(BacktestReport {
             equity,
             trades: portfolio.trades().to_vec(),

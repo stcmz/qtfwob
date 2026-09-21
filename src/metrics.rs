@@ -70,7 +70,11 @@ pub struct Metrics {
     pub calmar: f64,
     /// Notional traded per year as a multiple of average equity.
     pub turnover: f64,
+    /// Executions, including a position opened and still held.
+    pub num_fills: usize,
+    /// Closed round trips. Zero while a position is open and never exited.
     pub num_trades: usize,
+    /// Share of closed trades that were profitable; `NaN` when none have closed.
     pub win_rate: f64,
     /// Bars per year implied by the equity curve's timestamps, used for annualization.
     pub periods_per_year: f64,
@@ -107,7 +111,12 @@ pub fn bar_returns(equity: &[EquityPoint]) -> Vec<f64> {
         .collect()
 }
 
-pub fn compute_metrics(equity: &[EquityPoint], trades: &[Trade], traded_notional: f64) -> Metrics {
+pub fn compute_metrics(
+    equity: &[EquityPoint],
+    trades: &[Trade],
+    traded_notional: f64,
+    fills: usize,
+) -> Metrics {
     let contributed: f64 = equity.iter().map(|p| p.flow).sum();
     let end_equity = equity.last().map_or(0.0, |p| p.equity);
     let total_return = if contributed > 0.0 {
@@ -195,8 +204,10 @@ pub fn compute_metrics(equity: &[EquityPoint], trades: &[Trade], traded_notional
         .unwrap_or(0.0);
 
     let wins = trades.iter().filter(|t| t.pnl > 0.0).count();
+    // Undefined rather than zero when nothing has closed. Reporting 0% for a fully invested
+    // buy-and-hold reads as "every trade lost" when the truth is "no trade has finished".
     let win_rate = if trades.is_empty() {
-        0.0
+        f64::NAN
     } else {
         wins as f64 / trades.len() as f64
     };
@@ -213,6 +224,7 @@ pub fn compute_metrics(equity: &[EquityPoint], trades: &[Trade], traded_notional
         sortino,
         calmar,
         turnover,
+        num_fills: fills,
         num_trades: trades.len(),
         win_rate,
         periods_per_year,
@@ -419,8 +431,8 @@ mod tests {
             point(year, 220.0, 100.0),     // (100 + 100) * 1.1
             point(2 * year, 352.0, 100.0), // (220 + 100) * 1.1
         ];
-        let a = compute_metrics(&lump, &[], 0.0);
-        let b = compute_metrics(&drip, &[], 0.0);
+        let a = compute_metrics(&lump, &[], 0.0, 0);
+        let b = compute_metrics(&drip, &[], 0.0, 0);
 
         assert!((a.twr - 0.21).abs() < 1e-9, "lump twr {}", a.twr);
         assert!((b.twr - 0.21).abs() < 1e-9, "drip twr {}", b.twr);
@@ -455,7 +467,7 @@ mod tests {
             point(DAY, 50.0, 0.0),
             point(2 * DAY, 150.0, 100.0),
         ];
-        let m = compute_metrics(&curve, &[], 0.0);
+        let m = compute_metrics(&curve, &[], 0.0, 0);
         assert!(
             (m.max_drawdown - 0.5).abs() < 1e-9,
             "drawdown was {}",
@@ -479,7 +491,7 @@ mod tests {
             curve.push(point(time, 100.0 + f64::from(i), flow));
             time += if i % 5 == 4 { 3 * DAY } else { DAY };
         }
-        let m = compute_metrics(&curve, &[], 0.0);
+        let m = compute_metrics(&curve, &[], 0.0, 0);
         // 5/7 of 365.2425 is 260.9 bars a year — the weekday count, holidays aside.
         assert!(
             (m.periods_per_year - 260.9).abs() < 1.0,
@@ -499,7 +511,7 @@ mod tests {
             let equity = 100.0 * 1.001_f64.powi(i as i32);
             curve.push(point(i * DAY, equity, 0.0));
         }
-        let m = compute_metrics(&curve, &[], 0.0);
+        let m = compute_metrics(&curve, &[], 0.0, 0);
         assert_eq!(m.max_drawdown, 0.0);
         assert!(m.cagr > 0.4 && m.cagr < 0.5, "cagr {}", m.cagr);
         assert!(m.sharpe > 0.0, "a noiseless climb is all reward, no risk");
@@ -509,12 +521,12 @@ mod tests {
 
     #[test]
     fn a_degenerate_curve_yields_zeros_rather_than_nans() {
-        let m = compute_metrics(&[], &[], 0.0);
+        let m = compute_metrics(&[], &[], 0.0, 0);
         assert_eq!(m.end_equity, 0.0);
         assert!(m.twr.is_finite() && m.sharpe.is_finite() && m.cagr.is_finite());
 
         let single = [point(0, 100.0, 100.0)];
-        let m = compute_metrics(&single, &[], 0.0);
+        let m = compute_metrics(&single, &[], 0.0, 0);
         assert_eq!(m.periods_per_year, 0.0, "no span, so nothing to annualize");
         assert!(m.cagr.is_finite() && m.turnover.is_finite());
     }
@@ -523,7 +535,7 @@ mod tests {
     fn turnover_is_annualized_against_average_equity() {
         // Two years, flat at 1000, with 4000 of notional traded: 2x average equity per year.
         let curve = [point(0, 1_000.0, 1_000.0), point(730 * DAY, 1_000.0, 0.0)];
-        let m = compute_metrics(&curve, &[], 4_000.0);
+        let m = compute_metrics(&curve, &[], 4_000.0, 0);
         assert!((m.turnover - 2.0).abs() < 0.01, "turnover {}", m.turnover);
     }
 
@@ -543,7 +555,7 @@ mod tests {
             return_pct: 0.1,
         };
         let curve = [point(0, 100.0, 100.0), point(DAY, 110.0, 0.0)];
-        let m = compute_metrics(&curve, &[trade(1.0), trade(-1.0), trade(2.0)], 0.0);
+        let m = compute_metrics(&curve, &[trade(1.0), trade(-1.0), trade(2.0)], 0.0, 3);
         assert_eq!(m.num_trades, 3);
         assert!((m.win_rate - 2.0 / 3.0).abs() < 1e-9);
     }
