@@ -99,11 +99,11 @@ logic cannot reach forward even by accident.
 ## Usage
 
 ```text
-qtfwob backtest AAPL.fwob 1d rth sma-cross:20,50 --capital 100000 --commission per-share:0.005
-qtfwob backtest AAPL.fwob 5m sma-cross:10,30 --slippage bps:1 --output run/ --report run/equity.png
-qtfwob backtest MSFT.fwob 1d 2016-08-08..2026-08-06 buy-hold --capital 0 --deposit 1000 --every monthly
+qtfwob bt AAPL.fwob 1d rth sma-cross:20,50 --capital 100000 --commission per-share:0.005
+qtfwob bt AAPL.fwob 5m sma-cross:10,30 --slippage bps:1 --output run/ --report run/equity.png
+qtfwob bt MSFT.fwob 1d 2016-08-08..2026-08-06 buy-hold --capital 0 --deposit 1000 --every monthly
 qtfwob ic MSFT.fwob AAPL.fwob GOOGL.fwob 1d rth --signal rsi:14 --horizons 1,5,20,60
-qtfwob run experiment.toml --registry runs/
+qtfwob bt experiment.toml --registry runs/
 qtfwob wf experiment.toml --train 756 --test 252 --embargo 20
 ```
 
@@ -237,7 +237,7 @@ Wrap any parameter in a `{a,b,...}` set and pass `--sweep` to run the full carte
 a metric — the same idea as a hyperparameter grid search:
 
 ```text
-qtfwob backtest AAPL.fwob 1d sma-cross:{10,20,50},{100,200} --sweep --metric sharpe --top 10
+qtfwob bt AAPL.fwob 1d sma-cross:{10,20,50},{100,200} --sweep --metric sharpe --top 10
 ```
 
 `--metric` is `sharpe` (default), `sortino`, `calmar`, `twr`, `irr`, `return`, or `drawdown`.
@@ -258,7 +258,7 @@ indistinguishable from the best of that many coin flips.
 Pass several files and a portfolio strategy, and the run becomes a panel on one union calendar:
 
 ```text
-qtfwob backtest MSFT.fwob AAPL.fwob GOOGL.fwob 1d equal-weight --rebalance monthly --band 0.02
+qtfwob bt MSFT.fwob AAPL.fwob GOOGL.fwob 1d equal-weight --rebalance monthly --band 0.02
 ```
 
 A **weight strategy** says only what mix to hold — `equal-weight`, or `signal-tilt:SIGNAL:GAIN`,
@@ -337,13 +337,14 @@ as at 1, trading daily pays roughly twenty times the cost for the same informati
 
 ## Experiments as data
 
-A command line is fine for one question and hopeless as a record. `experiment.example.toml`
+`bt` takes its parameters either as tokens or as a TOML file — one operation, two calling
+protocols. A command line is fine for one question and hopeless as a record. `experiment.example.toml`
 describes a whole run — symbols, window, strategy, costs, funding — in one file that can be diffed,
 reviewed, and committed next to the finding it produced:
 
 ```text
-qtfwob run experiment.toml --registry runs/
-qtfwob run experiment.toml --registry runs/ --test    # spend the holdout, deliberately
+qtfwob bt experiment.toml --registry runs/
+qtfwob bt experiment.toml --registry runs/ --test    # spend the holdout, deliberately
 ```
 
 Unknown keys are a hard error. A `band` misspelled `bands` would otherwise revert to its default and
@@ -387,10 +388,10 @@ positive alongside the average.
 
 ### Spending the holdout
 
-`qtfwob run` uses the `train` window. Reaching the `test` window takes two flags:
+`qtfwob bt` uses the `train` window. Reaching the `test` window takes two flags:
 
 ```text
-qtfwob run experiment.toml --test --i-am-burning-the-holdout
+qtfwob bt experiment.toml --test --i-am-burning-the-holdout
 ```
 
 The second one is long and ugly on purpose. A holdout is spendable exactly once, and it is usually

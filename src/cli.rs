@@ -35,12 +35,10 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Backtest a strategy over a tick or bar FWOB file.
-    Backtest(BacktestArgs),
+    /// Backtest a strategy, from command-line tokens or an experiment TOML.
+    Bt(Box<BacktestArgs>),
     /// Score a signal's predictive power without trading it.
     Ic(IcArgs),
-    /// Run an experiment described by a TOML file, recording it for provenance.
-    Run(RunArgs),
     /// Walk an experiment forward through rolling out-of-sample windows.
     Wf(WfArgs),
 }
@@ -48,9 +46,8 @@ enum Command {
 impl Cli {
     pub fn run(self) -> Result<()> {
         match self.command {
-            Command::Backtest(args) => args.run(),
+            Command::Bt(args) => (*args).run(),
             Command::Ic(args) => args.run(),
-            Command::Run(args) => args.run(),
             Command::Wf(args) => args.run(),
         }
     }
@@ -117,12 +114,6 @@ impl FeedArgs {
             Some(path) => load_actions(path)?,
             None => ActionTable::default(),
         };
-        if adjust != AdjustmentMode::Raw && actions.is_empty() {
-            // Silence here would look identical to "this symbol never split", so say it once.
-            tracing::warn!(
-                "no corporate actions loaded; pass --actions FILE.toml if this symbol has splits"
-            );
-        }
         // A flag wins over the token's corresponding side, as in mdfwob.
         let start = self
             .start
@@ -158,9 +149,14 @@ impl FeedArgs {
 
 #[derive(Args)]
 #[command(
-    override_usage = "qtfwob backtest PATH... [INTERVAL] [rth] [START..END] STRATEGY [OPTIONS]"
+    override_usage = "qtfwob bt PATH... [INTERVAL] [rth] [START..END] STRATEGY [OPTIONS]
+       qtfwob bt EXPERIMENT.toml [OPTIONS]"
 )]
-#[command(after_help = "Tokens (any order), matching mdfwob:
+#[command(after_help = "Two ways in, one operation:
+  tokens   qtfwob bt MSFT.fwob 1d rth buy-hold --capital 100000
+  config   qtfwob bt experiment.toml --registry runs/
+
+Tokens (any order), matching mdfwob:
   paths:     one or more .fwob files; several make it a portfolio run
   interval:  1s 5m 1h 1d ...   (required for a tick file; ignored for a bar file)
   rth:       restrict to regular trading hours (default: extended)
@@ -186,6 +182,8 @@ Options:
   --adjust MODE          raw | split-only (default) | total-return
   --actions FILE.toml    corporate actions ([actions] table)
   --start D --end D      override either side of a START..END token
+  --registry DIR         append this run to DIR/runs.jsonl
+  --test                 with a config, run its test window (needs --i-am-burning-the-holdout)
   --no-sidecar           resample from source, ignoring any .bars.fwob")]
 struct BacktestArgs {
     /// One or more FWOB files, an optional interval token, and a strategy token (see below).
@@ -224,6 +222,18 @@ struct BacktestArgs {
     /// Allow fractional shares (default: whole shares, as a venue actually trades).
     #[arg(long)]
     fractional: bool,
+    /// Append a record of this run to `<DIR>/runs.jsonl`.
+    #[arg(long)]
+    registry: Option<PathBuf>,
+    /// With a config, run its `test` window instead of `train`.
+    #[arg(long)]
+    test: bool,
+    /// Confirms that spending the holdout is intended.
+    ///
+    /// Deliberate friction, and the flag is long and ugly on purpose. A holdout is spendable
+    /// exactly once, and it is usually spent by an absent-minded rerun rather than by a decision.
+    #[arg(long)]
+    i_am_burning_the_holdout: bool,
     /// How often a weight strategy rebalances: always | bars:N | weekly | monthly | quarterly | yearly.
     #[arg(long, default_value = "monthly")]
     rebalance: String,
@@ -355,6 +365,79 @@ fn parse_time(text: &str, tz: &str, end: bool) -> Result<u32> {
 
 impl BacktestArgs {
     fn run(self) -> Result<()> {
+        // A `.toml` among the tokens means the experiment is described by a file rather than by
+        // this command line. Same operation either way — only the calling protocol differs, which
+        // is why this is one subcommand and not two.
+        match self.config_token() {
+            Some(config) => self.run_experiment(&config),
+            None => self.run_tokens(),
+        }
+    }
+
+    /// The `.toml` token, if one was given, and a refusal if it was mixed with inline parameters.
+    fn config_token(&self) -> Option<PathBuf> {
+        self.tokens
+            .iter()
+            .find(|t| t.ends_with(".toml"))
+            .map(PathBuf::from)
+    }
+
+    /// Runs an experiment file. Run-level flags still apply; anything describing the experiment
+    /// itself must live in the file, so the record and the run cannot disagree.
+    fn run_experiment(&self, config: &Path) -> Result<()> {
+        if self.tokens.len() > 1 {
+            bail!(
+                "a config describes the whole experiment; move the other tokens into it or drop \
+                 the config"
+            );
+        }
+        let experiment = Experiment::load(config)?;
+        let window = if self.test {
+            self.burn_the_holdout(&experiment)?
+        } else {
+            experiment.period.train.as_ref()
+        };
+
+        let prepared = Prepared::build(&experiment, window)?;
+        let funding = prepared.funding(&experiment)?;
+        let mut strategy = prepared.strategy(&experiment, prepared.panel.len())?;
+        let report =
+            Backtest::funded(funding, prepared.exec).run(&prepared.panel, strategy.as_mut())?;
+
+        println!(
+            "window            {}",
+            if self.test { "test" } else { "train" }
+        );
+        print_report(&prepared.label, &report);
+
+        if let Some(dir) = &self.registry {
+            let record = build_record(&experiment, &prepared.panel, &report, self.test);
+            registry::append(dir, &record)?;
+            let trials = registry::trials(dir, &record.family)?;
+            println!("registry          {} (trial {trials})", record.run_id);
+        }
+        Ok(())
+    }
+
+    /// Guards the holdout behind a second, deliberately awkward flag.
+    ///
+    /// The friction is the feature. A holdout is spendable exactly once, and the way it usually
+    /// gets spent is not a decision but an absent-minded rerun — so the flag is long, ugly, and
+    /// impossible to type by accident.
+    fn burn_the_holdout<'a>(&self, experiment: &'a Experiment) -> Result<Option<&'a [String; 2]>> {
+        if !self.i_am_burning_the_holdout {
+            bail!(
+                "--test spends the holdout, which is spendable once. Pass \
+                 --i-am-burning-the-holdout as well if that is genuinely what you mean."
+            );
+        }
+        if experiment.period.test.is_none() {
+            bail!("--test was given but [period] test is not set in the config");
+        }
+        Ok(experiment.period.test.as_ref())
+    }
+
+    fn run_tokens(self) -> Result<()> {
         // Whatever the shared grammar cannot place is the strategy spec.
         let mut tokens = Tokens::classify(&self.tokens)?;
         if tokens.leftover.len() > 1 {
@@ -720,7 +803,7 @@ fn print_report(label: &str, report: &crate::metrics::BacktestReport) {
     println!("closed trades     {}", m.num_trades);
     // A rate over nothing is not zero. Printing 0% for a still-open position reads as total loss.
     match m.num_trades {
-        0 => println!("win rate          n/a (nothing closed yet)"),
+        0 => println!("win rate          n/a"),
         _ => println!("win rate          {:.1}%", m.win_rate * 100.0),
     }
     println!("contributed       {:.2}", m.contributed);
@@ -737,27 +820,6 @@ fn print_report(label: &str, report: &crate::metrics::BacktestReport) {
     println!("calmar            {:.3}", m.calmar);
     println!("turnover          {:.2}x/yr", m.turnover);
     println!("bars per year     {:.1}", m.periods_per_year);
-}
-
-#[derive(Args)]
-struct RunArgs {
-    /// TOML experiment file. See `experiment.example.toml`.
-    config: PathBuf,
-    /// Append a record of this run to `<DIR>/runs.jsonl`.
-    #[arg(long)]
-    registry: Option<PathBuf>,
-    /// Run the `test` window instead of `train`.
-    ///
-    /// The holdout is spendable once. Naming it explicitly is deliberate friction — a window you
-    /// have to ask for by name is one you cannot burn by forgetting which config you loaded.
-    #[arg(long)]
-    test: bool,
-    /// Confirms that spending the holdout is intended.
-    ///
-    /// Deliberate friction, and the flag is long and ugly on purpose. A holdout is spendable
-    /// exactly once, and it is usually spent by an absent-minded rerun rather than by a decision.
-    #[arg(long)]
-    i_am_burning_the_holdout: bool,
 }
 
 /// Everything an [`Experiment`] resolves to before a strategy is chosen.
@@ -865,55 +927,6 @@ impl Prepared {
             &experiment.strategy.deploy,
             &self.tz,
         )
-    }
-}
-
-impl RunArgs {
-    fn run(self) -> Result<()> {
-        let experiment = Experiment::load(&self.config)?;
-        let window = if self.test {
-            self.burn_the_holdout(&experiment)?
-        } else {
-            experiment.period.train.as_ref()
-        };
-
-        let prepared = Prepared::build(&experiment, window)?;
-        let funding = prepared.funding(&experiment)?;
-        let mut strategy = prepared.strategy(&experiment, prepared.panel.len())?;
-        let report =
-            Backtest::funded(funding, prepared.exec).run(&prepared.panel, strategy.as_mut())?;
-
-        println!(
-            "window            {}",
-            if self.test { "test" } else { "train" }
-        );
-        print_report(&prepared.label, &report);
-
-        if let Some(dir) = &self.registry {
-            let record = build_record(&experiment, &prepared.panel, &report, self.test);
-            registry::append(dir, &record)?;
-            let trials = registry::trials(dir, &record.family)?;
-            println!("registry          {} (trial {trials})", record.run_id);
-        }
-        Ok(())
-    }
-
-    /// Guards the holdout behind a second, deliberately awkward flag.
-    ///
-    /// The friction is the feature. A holdout is spendable exactly once, and the way it usually
-    /// gets spent is not a decision but an absent-minded rerun — so the flag is long, ugly, and
-    /// impossible to type by accident.
-    fn burn_the_holdout<'a>(&self, experiment: &'a Experiment) -> Result<Option<&'a [String; 2]>> {
-        if !self.i_am_burning_the_holdout {
-            bail!(
-                "--test spends the holdout, which is spendable once. Pass \
-                 --i-am-burning-the-holdout as well if that is genuinely what you mean."
-            );
-        }
-        if experiment.period.test.is_none() {
-            bail!("--test was given but [period] test is not set in the config");
-        }
-        Ok(experiment.period.test.as_ref())
     }
 }
 
@@ -1319,12 +1332,14 @@ mod tests {
         assert!(build_strategy("equal-weight", 3, rb, "monthly", "someday", tz).is_err());
     }
 
-    fn holdout_args(confirmed: bool) -> RunArgs {
-        RunArgs {
-            config: PathBuf::from("x.toml"),
-            registry: None,
-            test: true,
-            i_am_burning_the_holdout: confirmed,
+    fn holdout_args(confirmed: bool) -> BacktestArgs {
+        let mut argv = vec!["qtfwob", "bt", "e.toml", "--test"];
+        if confirmed {
+            argv.push("--i-am-burning-the-holdout");
+        }
+        match Cli::parse_from(argv).command {
+            Command::Bt(args) => *args,
+            _ => unreachable!("bt was requested"),
         }
     }
 
@@ -1359,26 +1374,15 @@ mod tests {
 
     #[test]
     fn the_clap_wiring_accepts_every_subcommand() {
-        assert!(Cli::try_parse_from(["qtfwob", "backtest", "A.fwob", "1d", "buy-hold"]).is_ok());
+        assert!(Cli::try_parse_from(["qtfwob", "bt", "A.fwob", "1d", "buy-hold"]).is_ok());
         assert!(
-            Cli::try_parse_from([
-                "qtfwob",
-                "backtest",
-                "A.fwob",
-                "B.fwob",
-                "1d",
-                "equal-weight"
-            ])
-            .is_ok(),
+            Cli::try_parse_from(["qtfwob", "bt", "A.fwob", "B.fwob", "1d", "equal-weight"]).is_ok(),
             "several files make it a portfolio run"
         );
         assert!(Cli::try_parse_from(["qtfwob", "ic", "A.fwob", "--signal", "rsi:14"]).is_ok());
-        assert!(Cli::try_parse_from(["qtfwob", "run", "e.toml"]).is_ok());
+        assert!(Cli::try_parse_from(["qtfwob", "bt", "e.toml"]).is_ok());
         assert!(Cli::try_parse_from(["qtfwob", "wf", "e.toml", "--train", "500"]).is_ok());
-        assert!(
-            Cli::try_parse_from(["qtfwob", "backtest"]).is_err(),
-            "no tokens"
-        );
+        assert!(Cli::try_parse_from(["qtfwob", "bt"]).is_err(), "no tokens");
         assert!(
             Cli::try_parse_from(["qtfwob", "ic", "A.fwob"]).is_err(),
             "--signal is required"
@@ -1565,10 +1569,8 @@ mod tests {
     }
 
     #[test]
-    fn the_token_grammar_is_shared_by_backtest_and_ic() {
-        assert!(
-            Cli::try_parse_from(["qtfwob", "backtest", "A.fwob", "1d", "rth", "buy-hold"]).is_ok()
-        );
+    fn the_token_grammar_is_shared_by_bt_and_ic() {
+        assert!(Cli::try_parse_from(["qtfwob", "bt", "A.fwob", "1d", "rth", "buy-hold"]).is_ok());
         assert!(
             Cli::try_parse_from([
                 "qtfwob",
@@ -1583,5 +1585,36 @@ mod tests {
             .is_ok(),
             "ic takes the same tokens, not a different dialect"
         );
+    }
+
+    /// One subcommand, two calling protocols. A config token routes to the experiment path; bare
+    /// tokens route to the inline path. Mixing them is refused rather than silently resolved, so a
+    /// recorded run and the file describing it can never disagree.
+    #[test]
+    fn bt_takes_either_a_config_or_tokens_but_not_both() {
+        let of = |argv: [&str; 4]| match Cli::parse_from(argv).command {
+            Command::Bt(args) => *args,
+            _ => unreachable!("bt was requested"),
+        };
+
+        let config = of(["qtfwob", "bt", "e.toml", "--test"]);
+        assert!(
+            config.config_token().is_some(),
+            "a .toml routes to a config"
+        );
+
+        let tokens = of(["qtfwob", "bt", "A.fwob", "buy-hold"]);
+        assert!(tokens.config_token().is_none(), "bare tokens stay inline");
+
+        let mixed = match Cli::parse_from(["qtfwob", "bt", "e.toml", "A.fwob", "buy-hold"]).command
+        {
+            Command::Bt(args) => *args,
+            _ => unreachable!(),
+        };
+        let error = mixed
+            .run_experiment(Path::new("e.toml"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("describes the whole experiment"), "{error}");
     }
 }
