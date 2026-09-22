@@ -25,9 +25,108 @@ use crate::sweep::{SweepMetric, expand_params};
 use crate::universe::Panel;
 use crate::validate;
 
+/// Help text is the only documentation most people read, so the examples live here as constants
+/// and are parsed by a test — see `every_help_example_parses`. An example that no longer works is
+/// worse than no example: it is a confident instruction to do something that fails.
+const CLI_AFTER_HELP: &str = "Examples:
+  qtfwob ic MSFT.fwob AAPL.fwob 1d --signal mom:20
+  qtfwob bt MSFT.fwob 1d rth sma-cross:50,200 --commission per-share:0.005
+  qtfwob wf experiment.toml
+
+Three questions, in that order. `ic` asks whether the signal orders the future
+at all, before a trading rule can flatter it. `bt` asks whether the edge
+survives costs. `wf` asks whether it was there all along, or only in the window
+it was fitted to. Failing one does not earn the next.";
+
+const BT_AFTER_HELP: &str = "Two ways in, one operation: command-line tokens, or an experiment
+TOML recording the same run. Passing both is refused rather than resolved by
+precedence -- a run and the file describing it must not be able to disagree.
+
+Tokens (any order), matching mdfwob:
+  paths:     one or more .fwob files; several make it a portfolio run
+  interval:  1s 5m 1h 1d ...  (a tick file needs one; a bar file ignores it)
+  rth:       restrict to regular trading hours (default: extended)
+  range:     START..END, either side optional (`..2026-01-01` is valid)
+  strategy:  single-symbol   buy-hold | sma-cross:FAST,SLOW
+             portfolio       equal-weight | signal-tilt:SIGNAL:GAIN
+
+Examples:
+  hold one name across a decade of extended-hours daily bars
+    qtfwob bt MSFT.fwob 1d 2016-01-01..2026-01-01 buy-hold
+
+  a crossover on regular hours, priced with a real broker's schedule
+    qtfwob bt MSFT.fwob 1d rth sma-cross:50,200 --commission bounded:0.0035,0.35,0.01
+
+  dollar-cost averaging: $1000 a month on top of the opening capital
+    qtfwob bt SPY.fwob 1d buy-hold --capital 10000 --deposit 1000 --every monthly
+
+  intraday, with slippage, over one half-year
+    qtfwob bt MSFT.fwob 5m rth 2026-01-01..2026-07-01 sma-cross:20,60 --slippage bps:2
+
+  an equal-weight book, rebalanced quarterly, ignoring drift under 2%
+    qtfwob bt AAPL.fwob MSFT.fwob 1d equal-weight --rebalance quarterly --band 0.02
+
+  the same book tilted by 20-bar momentum, capping turnover per rebalance
+    qtfwob bt AAPL.fwob MSFT.fwob 1d signal-tilt:mom:20:0.5 --max-turnover 0.25
+
+  rank every crossover pair in the set (quote the braces for the shell)
+    qtfwob bt MSFT.fwob 1d 'sma-cross:{10,20,50},{100,200}' --sweep --metric sortino
+
+  keep the trades, the equity curve and a chart
+    qtfwob bt MSFT.fwob 1d buy-hold --output runs/ --report equity.png
+
+  run an experiment file, recording it for later comparison
+    qtfwob bt experiment.toml --registry runs/
+
+  spend the holdout -- once, and on purpose
+    qtfwob bt experiment.toml --test --i-am-burning-the-holdout";
+
+const IC_AFTER_HELP: &str = "Signals:
+  mom:N        trailing N-bar return (momentum)
+  dist:N       distance from the N-bar SMA, as a fraction (mean reversion)
+  rsi:N vol:N ret:simple ret:log sma:N ema:N dema:N   (any mdfwob indicator)
+  -SPEC        invert any of the above
+
+Examples:
+  is 20-bar momentum worth trading on this name, and for how long
+    qtfwob ic MSFT.fwob 1d --signal mom:20
+
+  the picking question instead: does it rank these names against each other
+    qtfwob ic AAPL.fwob MSFT.fwob NVDA.fwob 1d --signal mom:20
+
+  mean reversion, inverted, scored only where it should act (note the `=`:
+  a leading `-` is otherwise read as a flag)
+    qtfwob ic MSFT.fwob 1d rth --signal=-dist:50 --horizons 1,3,5
+
+Reading the output:
+  IC is a rank correlation, so honest daily-bar numbers are small: |IC| around
+  0.03 is a real edge, and anything past ~0.15 is more likely a bug. The t-stat
+  is optimistic at long horizons, where overlapping windows share bars.
+
+  Inverting a signal is not a second hypothesis. IC(-s) == -IC(s) exactly, so a
+  promising number found by flipping the sign of a disappointing one is the same
+  measurement read backwards, and costs a trial either way.";
+
+const WF_AFTER_HELP: &str = "Each split trains on `--train` bars and is scored on the `--test` bars
+that follow, with `--embargo` bars dropped between them. Only the test window is
+scored: the training bars run so indicators are warm, and their equity is
+discarded.
+
+Examples:
+  three years in, one year out, the default
+    qtfwob wf experiment.toml
+
+  shorter windows for a shorter history, recording every split
+    qtfwob wf experiment.toml --train 252 --test 63 --registry runs/
+
+Return-based metrics only. TWR, Sharpe and drawdown are meaningful on a
+sub-window; contributed capital, IRR and total return are not, because the
+capital arrived before the window opened.";
+
 #[derive(Parser)]
 #[command(name = "qtfwob", bin_name = "qtfwob", version)]
 #[command(about = "Backtest trading strategies over FWOB market data")]
+#[command(after_help = CLI_AFTER_HELP)]
 pub struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -152,17 +251,7 @@ impl FeedArgs {
     override_usage = "qtfwob bt PATH... [INTERVAL] [rth] [START..END] STRATEGY [OPTIONS]
        qtfwob bt EXPERIMENT.toml [OPTIONS]"
 )]
-#[command(after_help = "Two ways in, one operation:
-  tokens   qtfwob bt MSFT.fwob 1d rth buy-hold --capital 100000
-  config   qtfwob bt experiment.toml --registry runs/
-
-Tokens (any order), matching mdfwob:
-  paths:     one or more .fwob files; several make it a portfolio run
-  interval:  1s 5m 1h 1d ...   (required for a tick file; ignored for a bar file)
-  rth:       restrict to regular trading hours (default: extended)
-  range:     START..END, either side optional, e.g. 2024-01-01..2026-01-01 or ..2026-01-01
-  strategy:  single-symbol   buy-hold | sma-cross:FAST,SLOW
-             portfolio       equal-weight | signal-tilt:SIGNAL:GAIN")]
+#[command(after_help = BT_AFTER_HELP)]
 struct BacktestArgs {
     /// One or more FWOB files, an optional interval token, and a strategy token (see below).
     #[arg(value_name = "TOKEN", num_args = 1.., required = true)]
@@ -607,16 +696,7 @@ impl BacktestArgs {
 }
 
 #[derive(Args)]
-#[command(after_help = "Signals:
-  mom:N        trailing N-bar return (momentum)
-  dist:N       distance from the N-bar SMA, as a fraction (mean reversion)
-  rsi:N vol:N ret:simple ret:log sma:N ema:N dema:N   (any mdfwob indicator)
-  -SPEC        invert any of the above
-
-Reading the output:
-  IC is a rank correlation, so honest daily-bar numbers are small: |IC| around
-  0.03 is a real edge, and anything past ~0.15 is more likely a bug. The t-stat
-  is optimistic at long horizons, where overlapping windows share bars.")]
+#[command(after_help = IC_AFTER_HELP)]
 struct IcArgs {
     /// FWOB files, an optional interval, an optional `rth` token, and an optional `START..END`.
     #[arg(value_name = "TOKEN", num_args = 1.., required = true)]
@@ -910,16 +990,7 @@ impl Prepared {
 }
 
 #[derive(Args)]
-#[command(
-    after_help = "Each split trains on `--train` bars and is scored on the `--test` bars that
-follow, with `--embargo` bars dropped between them. Only the test window is
-scored: the training bars run so indicators are warm, and their equity is
-discarded.
-
-Return-based metrics only. TWR, Sharpe and drawdown are meaningful on a
-sub-window; contributed capital, IRR and total return are not, because the
-capital arrived before the window opened."
-)]
+#[command(after_help = WF_AFTER_HELP)]
 struct WfArgs {
     /// TOML experiment file. See `experiment.example.toml`.
     config: PathBuf,
@@ -1595,5 +1666,34 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("describes the whole experiment"), "{error}");
+    }
+
+    /// Every example printed in `--help` must actually parse.
+    ///
+    /// Help is the only documentation most people read, and it drifts silently: nothing fails
+    /// when a flag is renamed out from under an example. This is the cheapest possible guard --
+    /// it proves the example is still *accepted*, not that it still does what the line above it
+    /// claims, which is the part a reader still has to keep honest.
+    #[test]
+    fn every_help_example_parses() {
+        let mut checked = 0;
+        for text in [CLI_AFTER_HELP, BT_AFTER_HELP, IC_AFTER_HELP, WF_AFTER_HELP] {
+            for line in text.lines().map(str::trim) {
+                if !line.starts_with("qtfwob ") {
+                    continue;
+                }
+                // Examples quote brace sets so a POSIX shell does not expand them first; argv as
+                // the program receives it has those quotes already stripped.
+                let argv = line.split_whitespace().map(|arg| arg.trim_matches('\''));
+                if let Err(error) = Cli::try_parse_from(argv) {
+                    panic!("help example does not parse:\n    {line}\n{error}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 12,
+            "expected examples in the help texts, found {checked}"
+        );
     }
 }
