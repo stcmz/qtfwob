@@ -14,6 +14,7 @@ use mdfwob_core::analysis::{
     VolumeSma,
 };
 use qtfwob::features::FeatureCache;
+use qtfwob::indicators::Atr;
 use qtfwob::model::Bar;
 
 /// A deliberately irregular series: trending, mean-reverting, and flat stretches, with varying
@@ -55,6 +56,8 @@ fn indicators() -> Vec<Box<dyn Indicator>> {
         Box::new(VolumeSma { period: 10 }),
         Box::new(VolumeEma { period: 10 }),
         Box::new(VolumeDema { period: 6 }),
+        Box::new(Atr { period: 14 }),
+        Box::new(Atr { period: 20 }),
     ]
 }
 

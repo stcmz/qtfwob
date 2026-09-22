@@ -76,6 +76,30 @@ pub struct Metrics {
     pub num_trades: usize,
     /// Share of closed trades that were profitable; `NaN` when none have closed.
     pub win_rate: f64,
+    /// Mean PnL of the winning trades; `NaN` when none won.
+    pub avg_win: f64,
+    /// Mean PnL of the losing trades, as a **positive** magnitude; `NaN` when none lost.
+    pub avg_loss: f64,
+    /// `avg_win / avg_loss` — how many losers one winner pays for.
+    ///
+    /// This is the number a trend-follower is actually managed to. A rule designed to take many
+    /// small losses and let a few winners run reports a *low* win rate by construction, and
+    /// judging it on that alone reads a working strategy as a broken one. Win rate and payoff are
+    /// only meaningful together: the break-even payoff is `(1 - win_rate) / win_rate`, so a 35%
+    /// win rate needs a payoff above 1.86 and a 60% win rate needs only 0.67.
+    ///
+    /// `NaN` when either side is empty — a run with no losing trade has no payoff ratio, it has
+    /// too little history.
+    pub payoff: f64,
+    /// Mean PnL per closed trade: `win_rate * avg_win - (1 - win_rate) * avg_loss`.
+    ///
+    /// The single number that decides whether the edge is positive. Currency, not a ratio, so it
+    /// is comparable across strategies only at the same position size.
+    pub expectancy: f64,
+    /// Gross profit divided by gross loss. `f64::INFINITY` when nothing lost.
+    pub profit_factor: f64,
+    /// Mean days a closed position was held, entry fill to exit fill.
+    pub avg_hold_days: f64,
     /// Bars per year implied by the equity curve's timestamps, used for annualization.
     pub periods_per_year: f64,
 }
@@ -211,6 +235,7 @@ pub fn compute_metrics(
     } else {
         wins as f64 / trades.len() as f64
     };
+    let payoffs = trade_payoffs(trades);
 
     Metrics {
         contributed,
@@ -227,7 +252,74 @@ pub fn compute_metrics(
         num_fills: fills,
         num_trades: trades.len(),
         win_rate,
+        avg_win: payoffs.avg_win,
+        avg_loss: payoffs.avg_loss,
+        payoff: payoffs.payoff,
+        expectancy: payoffs.expectancy,
+        profit_factor: payoffs.profit_factor,
+        avg_hold_days: payoffs.avg_hold_days,
         periods_per_year,
+    }
+}
+
+/// The shape of the closed trades, as distinct from how many of them won.
+struct Payoffs {
+    avg_win: f64,
+    avg_loss: f64,
+    payoff: f64,
+    expectancy: f64,
+    profit_factor: f64,
+    avg_hold_days: f64,
+}
+
+/// Splits closed trades into winners and losers and summarizes each side.
+///
+/// A trade at exactly zero PnL counts as neither, matching `win_rate`'s `pnl > 0.0` test: it moves
+/// the expectancy (through the divisor) without claiming to be a win or a loss.
+fn trade_payoffs(trades: &[Trade]) -> Payoffs {
+    let mut gross_win = 0.0;
+    let mut gross_loss = 0.0; // positive magnitude
+    let (mut wins, mut losses) = (0usize, 0usize);
+    let mut held = 0.0;
+    for trade in trades {
+        if trade.pnl > 0.0 {
+            gross_win += trade.pnl;
+            wins += 1;
+        } else if trade.pnl < 0.0 {
+            gross_loss -= trade.pnl;
+            losses += 1;
+        }
+        held += f64::from(trade.exit_time.saturating_sub(trade.entry_time));
+    }
+
+    let mean = |total: f64, n: usize| {
+        if n == 0 { f64::NAN } else { total / n as f64 }
+    };
+    let avg_win = mean(gross_win, wins);
+    let avg_loss = mean(gross_loss, losses);
+    Payoffs {
+        avg_win,
+        avg_loss,
+        // NaN propagates through the division on its own, which is the answer we want: with no
+        // loser yet, the ratio is unknown rather than infinite.
+        payoff: avg_win / avg_loss,
+        expectancy: if trades.is_empty() {
+            f64::NAN
+        } else {
+            (gross_win - gross_loss) / trades.len() as f64
+        },
+        profit_factor: if gross_loss > 0.0 {
+            gross_win / gross_loss
+        } else if gross_win > 0.0 {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        },
+        avg_hold_days: if trades.is_empty() {
+            f64::NAN
+        } else {
+            held / trades.len() as f64 / 86_400.0
+        },
     }
 }
 
@@ -558,5 +650,88 @@ mod tests {
         let m = compute_metrics(&curve, &[trade(1.0), trade(-1.0), trade(2.0)], 0.0, 3);
         assert_eq!(m.num_trades, 3);
         assert!((m.win_rate - 2.0 / 3.0).abs() < 1e-9);
+    }
+
+    fn closed(pnl: f64, held_days: u32) -> Trade {
+        Trade {
+            symbol: 0,
+            entry_time: DAY,
+            exit_time: DAY + held_days * DAY,
+            side: crate::model::Side::Long,
+            qty: 1.0,
+            entry_price: 100.0,
+            exit_price: 100.0 + pnl,
+            commission: 0.0,
+            pnl,
+            return_pct: pnl / 100.0,
+        }
+    }
+
+    /// The case the payoff block exists for: a losing-looking win rate over a winning strategy.
+    #[test]
+    fn a_low_win_rate_with_a_high_payoff_is_a_positive_edge() {
+        // Three small losses, one large win: cis's stated shape.
+        let trades = [
+            closed(-100.0, 5),
+            closed(-100.0, 3),
+            closed(-100.0, 4),
+            closed(900.0, 60),
+        ];
+        let p = trade_payoffs(&trades);
+        assert_eq!(p.avg_win, 900.0);
+        assert_eq!(p.avg_loss, 100.0, "reported as a positive magnitude");
+        assert_eq!(p.payoff, 9.0);
+        assert_eq!(p.expectancy, 150.0, "(900 - 300) / 4");
+        assert_eq!(p.profit_factor, 3.0);
+        assert_eq!(p.avg_hold_days, 18.0, "(5 + 3 + 4 + 60) / 4");
+
+        // The 25% win rate alone would read as failure; the break-even payoff is what disputes it.
+        let win_rate = 0.25;
+        assert!(
+            p.payoff > (1.0 - win_rate) / win_rate,
+            "3.0 is the bar, 9.0 clears it"
+        );
+    }
+
+    /// The break-even identity the report prints, checked rather than asserted in a comment.
+    #[test]
+    fn expectancy_is_zero_exactly_at_the_break_even_payoff() {
+        // 40% win rate: break-even payoff is 0.6/0.4 = 1.5.
+        let trades = [
+            closed(150.0, 1),
+            closed(150.0, 1),
+            closed(-100.0, 1),
+            closed(-100.0, 1),
+            closed(-100.0, 1),
+        ];
+        let p = trade_payoffs(&trades);
+        assert_eq!(p.payoff, 1.5);
+        assert!(p.expectancy.abs() < 1e-12, "got {}", p.expectancy);
+        assert_eq!(p.profit_factor, 1.0);
+    }
+
+    /// An empty side has no ratio. Reporting 0 would claim the losers were free.
+    #[test]
+    fn a_missing_side_is_undefined_rather_than_zero() {
+        let only_wins = [closed(100.0, 1)];
+        let p = trade_payoffs(&only_wins);
+        assert!(p.avg_loss.is_nan(), "no losing trade");
+        assert!(p.payoff.is_nan(), "no payoff ratio without a loser");
+        assert_eq!(p.profit_factor, f64::INFINITY);
+        assert_eq!(p.expectancy, 100.0);
+
+        let none: [Trade; 0] = [];
+        let p = trade_payoffs(&none);
+        assert!(p.expectancy.is_nan() && p.avg_hold_days.is_nan());
+    }
+
+    /// A scratch trade is neither a win nor a loss, but it did consume a slot.
+    #[test]
+    fn a_flat_trade_dilutes_expectancy_without_counting_as_either_side() {
+        let trades = [closed(100.0, 1), closed(0.0, 1)];
+        let p = trade_payoffs(&trades);
+        assert_eq!(p.avg_win, 100.0);
+        assert!(p.avg_loss.is_nan());
+        assert_eq!(p.expectancy, 50.0, "averaged over both trades");
     }
 }

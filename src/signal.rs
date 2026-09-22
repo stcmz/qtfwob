@@ -154,11 +154,17 @@ pub fn parse_signal(spec: &str) -> Result<Box<dyn Signal>> {
         "dist" => Ok(Box::new(Distance {
             period: parse_period(kind, arg)?,
         })),
+        // A price-level quantity, so a poor *signal* for the same reason `sma:20` is — its rank
+        // over time largely tracks the price's. It is here because strategies size and place stops
+        // with it, and going through `Signal` is what puts it in the feature cache.
+        "atr" => Ok(Box::new(FromIndicator(crate::indicators::Atr {
+            period: parse_period(kind, arg)?,
+        }))),
         _ => match parse_spec(spec) {
             Some(indicator) => Ok(Box::new(indicator?)),
             None => bail!(
                 "unknown signal {spec:?}; use mom:N, dist:N, or an indicator spec \
-                 (rsi:N, vol:N, ret:simple, sma:N, ema:N, …), optionally prefixed with `-`"
+                 (rsi:N, vol:N, atr:N, ret:simple, sma:N, ema:N, …), optionally prefixed with `-`"
             ),
         },
     }

@@ -865,6 +865,28 @@ fn print_report(label: &str, report: &crate::metrics::BacktestReport) {
         0 => println!("win rate          n/a"),
         _ => println!("win rate          {:.1}%", m.win_rate * 100.0),
     }
+    // Win rate alone misreads any rule built on asymmetric payoffs, so the shape of the trades is
+    // printed beside it rather than left for the reader to infer. `--` where a side is empty: with
+    // no losing trade there is no payoff ratio, which is not the same as a payoff of zero.
+    if m.num_trades > 0 {
+        let or_dash = |v: f64, width: usize| match v.is_finite() {
+            true => format!("{v:>width$.2}"),
+            false => format!("{:>width$}", "--"),
+        };
+        println!(
+            "avg win / loss    {} / {}",
+            or_dash(m.avg_win, 1),
+            or_dash(m.avg_loss, 1)
+        );
+        println!("payoff ratio      {}", or_dash(m.payoff, 1));
+        // The bar a payoff must clear at this win rate for the edge to be positive at all.
+        if m.win_rate > 0.0 && m.win_rate < 1.0 {
+            println!("  break-even at   {:.2}", (1.0 - m.win_rate) / m.win_rate);
+        }
+        println!("expectancy/trade  {}", or_dash(m.expectancy, 1));
+        println!("profit factor     {}", or_dash(m.profit_factor, 1));
+        println!("avg hold          {:.1} days", m.avg_hold_days);
+    }
     println!("contributed       {:.2}", m.contributed);
     println!("end equity        {:.2}", m.end_equity);
     println!("total return      {:.2}%", m.total_return * 100.0);

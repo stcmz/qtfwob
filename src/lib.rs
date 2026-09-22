@@ -25,6 +25,7 @@ pub mod features;
 pub mod feed;
 pub mod funding;
 pub mod ic;
+pub mod indicators;
 pub mod metrics;
 pub mod model;
 pub mod persist;
