@@ -621,6 +621,7 @@ mod tests {
             qty: 40.0,
             price: 100.0,
             commission: 0.0,
+            tag: None,
         });
         let ctx = Ctx::new(&panel, 0, &feats, &portfolio);
 

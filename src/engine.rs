@@ -127,7 +127,17 @@ impl Backtest {
             // 3) After warm-up, the strategy decides; new orders rest for the next bar.
             if t + 1 >= warmup {
                 let ctx = Ctx::new(panel, t, &feats, &portfolio);
-                resting.extend(strategy.on_bar(&ctx).into_iter().map(Working::new));
+                for order in strategy.on_bar(&ctx) {
+                    // A tagged order replaces the resting one it is the successor of. This is what
+                    // lets a strategy re-place a stop whose level it recomputed, rather than
+                    // needing a cancel API — and it is why the replacement cannot half-happen.
+                    if let Some(tag) = order.tag {
+                        resting.retain(|w: &Working| {
+                            w.order.symbol != order.symbol || w.order.tag != Some(tag)
+                        });
+                    }
+                    resting.push(Working::new(order));
+                }
             }
         }
 
@@ -150,6 +160,7 @@ mod tests {
     use super::*;
     use crate::commission::{Commission, Slippage};
     use crate::model::Bar;
+    use crate::model::{Fill, Order, Side};
     use crate::strategy::SmaCross;
 
     fn bar(time: u32, price: f64) -> Bar {
@@ -261,7 +272,6 @@ mod tests {
     // --- funding -------------------------------------------------------------------------------
 
     use crate::funding::{CashFlow, FundingSchedule, Period};
-    use crate::model::Order;
 
     /// Trades nothing, so the equity curve is the funding schedule and nothing else.
     struct Idle;
@@ -415,5 +425,110 @@ mod tests {
                 .run(&panel, &mut Idle)
                 .is_err()
         );
+    }
+
+    /// A strategy that buys once, then re-places a protective stop under a rising price every
+    /// bar. Without replacement each bar would leave another live sell order behind.
+    struct RatchetingStop {
+        tag: crate::model::OrderTag,
+        placed_entry: bool,
+        stop: f64,
+        fills: std::rc::Rc<std::cell::RefCell<Vec<Fill>>>,
+    }
+
+    impl Strategy for RatchetingStop {
+        fn on_bar(&mut self, ctx: &Ctx<'_>) -> Vec<Order> {
+            let mut orders = Vec::new();
+            if !self.placed_entry {
+                self.placed_entry = true;
+                orders.push(Order::buy(0, 10.0));
+                return orders;
+            }
+            if ctx.position(0).qty > 0.0 {
+                // Trail 5 below the close, ratcheting up only -- a level that changes every bar,
+                // which is exactly what a fixed `TrailingStop { offset }` cannot express.
+                self.stop = self.stop.max(ctx.mark(0).unwrap_or(0.0) - 5.0);
+                orders.push(Order::stop(0, Side::Short, 10.0, self.stop).tagged(self.tag));
+            }
+            orders
+        }
+        fn on_fill(&mut self, fill: &Fill) {
+            self.fills.borrow_mut().push(*fill);
+        }
+    }
+
+    /// The property order tags exist for: N placements of the same tag leave one resting order.
+    #[test]
+    fn a_tagged_order_replaces_its_predecessor_rather_than_stacking() {
+        // Rise to 30, then collapse through every stop level the strategy ever set.
+        let panel = single(&[10.0, 12.0, 14.0, 16.0, 20.0, 30.0, 1.0, 1.0]);
+        let fills = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut strategy = RatchetingStop {
+            tag: 7,
+            placed_entry: false,
+            stop: 0.0,
+            fills: fills.clone(),
+        };
+        let exec = SimExecution::new(Commission::None, Slippage::None);
+        let report = Backtest::new(10_000.0, exec)
+            .run(&panel, &mut strategy)
+            .unwrap();
+
+        // One buy, one stop-out. Were the stops stacking, the crash bar would have filled every
+        // one of the five resting sells and opened a 40-share short.
+        let fills = fills.borrow();
+        assert_eq!(fills.len(), 2, "expected entry + one stop, got {fills:?}");
+        assert_eq!(report.trades.len(), 1);
+        assert_eq!(
+            report.equity.last().unwrap().position,
+            0.0,
+            "flat after the stop, not short"
+        );
+
+        // The fill carries the tag, which is how a strategy knows its stop fired rather than an
+        // exit it placed itself.
+        assert_eq!(fills[0].tag, None, "the entry was anonymous");
+        assert_eq!(fills[1].tag, Some(7), "the stop is identifiable");
+    }
+
+    /// Replacement is scoped per symbol: one tag can mean "my stop" across the whole book.
+    #[test]
+    fn the_same_tag_on_two_symbols_does_not_collide() {
+        let bars = |prices: &[f64]| -> Vec<Bar> {
+            prices
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| bar(i as u32 + 1, p))
+                .collect()
+        };
+        let panel = Panel::from_series(
+            vec!["A".into(), "B".into()],
+            vec![bars(&[10.0, 10.0, 1.0]), bars(&[10.0, 10.0, 10.0])],
+        )
+        .unwrap();
+
+        struct TwoStops(bool);
+        impl Strategy for TwoStops {
+            fn on_bar(&mut self, _ctx: &Ctx<'_>) -> Vec<Order> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Vec::new();
+                }
+                vec![
+                    Order::buy(0, 10.0),
+                    Order::buy(1, 10.0),
+                    // Same tag, different symbols: both must survive.
+                    Order::stop(0, Side::Short, 10.0, 5.0).tagged(1),
+                    Order::stop(1, Side::Short, 10.0, 5.0).tagged(1),
+                ]
+            }
+        }
+
+        let exec = SimExecution::new(Commission::None, Slippage::None);
+        let report = Backtest::new(10_000.0, exec)
+            .run(&panel, &mut TwoStops(false))
+            .unwrap();
+        // A's stop fires on the collapse; B's is still resting and its position is intact.
+        assert_eq!(report.trades.len(), 1, "only A stopped out");
+        assert_eq!(report.trades[0].symbol, 0);
     }
 }

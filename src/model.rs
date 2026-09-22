@@ -75,6 +75,23 @@ impl Size {
     }
 }
 
+/// A strategy-private label on an order, giving it an identity that survives a bar.
+///
+/// Orders are otherwise anonymous values: the engine holds unfilled ones in a resting pool and has
+/// no way to be told "that one, the protective stop — it has moved." Tagging solves that without a
+/// cancel API, because placing a tagged order **replaces** any resting order carrying the same tag
+/// on the same symbol.
+///
+/// Replace rather than cancel-then-place, deliberately. The level of a volatility stop is
+/// recomputed from scratch every bar, so the strategy's natural expression is "this is where the
+/// stop is now", not "retract the old one, then submit a new one" — and a two-step form has a
+/// window where a crash between the steps leaves the position naked. One tagged placement cannot
+/// half-happen.
+///
+/// The value is meaningless to the engine, which only compares it. Scoping is per symbol, so a
+/// strategy can use a single constant for "my stop" across the whole book.
+pub type OrderTag = u32;
+
 /// An order submitted by a strategy.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Order {
@@ -82,14 +99,25 @@ pub struct Order {
     pub symbol: SymbolId,
     pub size: Size,
     pub kind: OrderKind,
+    /// Identity for replacement; see [`OrderTag`]. `None` means the order is anonymous and
+    /// neither replaces anything nor can be replaced — which is every order that is placed once
+    /// and left to fill.
+    pub tag: Option<OrderTag>,
 }
 
 impl Order {
+    /// Labels this order for replacement; see [`OrderTag`].
+    pub fn tagged(mut self, tag: OrderTag) -> Self {
+        self.tag = Some(tag);
+        self
+    }
+
     fn shares(symbol: SymbolId, side: Side, qty: f64, kind: OrderKind) -> Self {
         Self {
             symbol,
             size: Size::Shares { side, qty },
             kind,
+            tag: None,
         }
     }
     pub fn market(symbol: SymbolId, side: Side, qty: f64) -> Self {
@@ -118,6 +146,7 @@ impl Order {
             symbol,
             size: Size::Notional { side, value },
             kind: OrderKind::Market,
+            tag: None,
         }
     }
 
@@ -131,6 +160,7 @@ impl Order {
             symbol,
             size: Size::TargetValue(value),
             kind: OrderKind::Market,
+            tag: None,
         }
     }
 
@@ -157,6 +187,12 @@ pub struct Fill {
     pub qty: f64,
     pub price: f64,
     pub commission: f64,
+    /// The tag of the order that produced this fill, if it had one.
+    ///
+    /// Without it `on_fill` can only guess from side and quantity, which cannot distinguish a
+    /// protective stop firing from a deliberate exit of the same size — and a strategy that
+    /// mistakes one for the other keeps managing a position it no longer holds.
+    pub tag: Option<OrderTag>,
 }
 
 /// A signed position in one instrument. Positive = long, negative = short.

@@ -208,6 +208,7 @@ mod tests {
             qty,
             price,
             commission: 0.0,
+            tag: None,
         }
     }
 

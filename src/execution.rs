@@ -190,6 +190,7 @@ impl SimExecution {
             qty,
             price,
             commission: self.commission.charge(qty, price),
+            tag: order.tag,
         })
     }
 
