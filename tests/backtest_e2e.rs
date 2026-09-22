@@ -58,7 +58,7 @@ fn cli_backtest_runs_over_a_bar_file() {
     let chart = dir.join("chart.png");
     let out = Command::new(exe)
         .args([
-            "backtest",
+            "bt",
             path.to_str().unwrap(),
             "sma-cross:2,3",
             "--capital",
@@ -108,7 +108,7 @@ fn cli_sweep_ranks_a_parameter_grid() {
 
     let out = Command::new(exe)
         .args([
-            "backtest",
+            "bt",
             path.to_str().unwrap(),
             "sma-cross:{2,3},{3,4}", // 2x2 grid -> 4 runs
             "--sweep",
