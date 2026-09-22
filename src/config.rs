@@ -82,6 +82,12 @@ pub struct StrategyConfig {
     pub kind: String,
     /// How fast capital is committed: `immediate`, `linear:BARS`, `gated:SIGNAL:THRESHOLD`.
     pub deploy: String,
+    /// Symbol read as the market regime and never traded, e.g. `"SPY"`.
+    ///
+    /// It must be one of the `[data] symbols`, since the panel is what supplies its bars — it is
+    /// excluded from trading rather than loaded separately, so its calendar is the same one every
+    /// tradable name is aligned to.
+    pub benchmark: Option<String>,
 }
 
 impl Default for StrategyConfig {
@@ -89,6 +95,7 @@ impl Default for StrategyConfig {
         Self {
             kind: "buy-hold".into(),
             deploy: "immediate".into(),
+            benchmark: None,
         }
     }
 }

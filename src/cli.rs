@@ -9,6 +9,7 @@ use mdfwob_core::analysis::{ActionTable, AdjustmentMode, Interval, load_actions}
 use rayon::prelude::*;
 
 use crate::alloc::{Cadence, EqualWeight, Rebalancer, SignalTilt, WeightAdapter, Weights};
+use crate::cis::Cis;
 use crate::commission::{Commission, Slippage};
 use crate::config::Experiment;
 use crate::deploy::{Deployed, DeploymentPolicy};
@@ -18,6 +19,7 @@ use crate::feed::FeedOptions;
 use crate::funding::{FundingSchedule, Period};
 use crate::ic::{cross_sectional_ic, decay_curve};
 use crate::metrics::Metrics;
+use crate::model::SymbolId;
 use crate::registry;
 use crate::signal::parse_signal;
 use crate::strategy::{BuyHold, SmaCross, Strategy};
@@ -49,6 +51,7 @@ Tokens (any order), matching mdfwob:
   range:     START..END, either side optional (`..2026-01-01` is valid)
   strategy:  single-symbol   buy-hold | sma-cross:FAST,SLOW
              portfolio       equal-weight | signal-tilt:SIGNAL:GAIN
+                             cis[:RISK,STOP_ATR,TRAIL_ATR,TOP]
 
 Examples:
   hold one name across a decade of extended-hours daily bars
@@ -68,6 +71,9 @@ Examples:
 
   the same book tilted by 20-bar momentum, capping turnover per rebalance
     qtfwob bt AAPL.fwob MSFT.fwob 1d signal-tilt:mom:20:0.5 --max-turnover 0.25
+
+  trend-following across a universe, gated on the market's own 200-day trend
+    qtfwob bt *.fwob SPY.fwob 1d rth cis --benchmark SPY
 
   rank every crossover pair in the set (quote the braces for the shell)
     qtfwob bt MSFT.fwob 1d 'sma-cross:{10,20,50},{100,200}' --sweep --metric sortino
@@ -317,6 +323,9 @@ struct BacktestArgs {
     /// How fast capital is committed: immediate | linear:BARS | gated:SIGNAL:THRESHOLD.
     #[arg(long, default_value = "immediate")]
     deploy: String,
+    /// Symbol read as the market regime and never traded, e.g. `SPY` (pass its file too).
+    #[arg(long)]
+    benchmark: Option<String>,
     #[command(flatten)]
     feed: FeedArgs,
 }
@@ -536,7 +545,7 @@ impl BacktestArgs {
             return self.run_sweep(&label, &panel, exec, funding, &spec);
         }
 
-        let mut strategy = self.strategy(&spec, panel.len())?;
+        let mut strategy = self.strategy(&spec, &panel)?;
         let report = Backtest::funded(funding, exec).run(&panel, strategy.as_mut())?;
         print_report(&label, &report);
 
@@ -557,15 +566,33 @@ impl BacktestArgs {
     }
 
     /// Builds the strategy named by `spec`, wiring the portfolio flags in for weight strategies.
-    fn strategy(&self, spec: &str, symbols: usize) -> Result<Box<dyn Strategy>> {
+    fn strategy(&self, spec: &str, panel: &Panel) -> Result<Box<dyn Strategy>> {
         build_strategy(
             spec,
-            symbols,
+            panel.len(),
             Rebalancer::new(self.band, self.max_turnover, self.cash_first),
             &self.rebalance,
             &self.deploy,
             &self.feed.tz,
+            self.benchmark_id(panel)?,
         )
+    }
+
+    /// Resolves `--benchmark` against the loaded panel.
+    ///
+    /// A name that is not in the panel is an error rather than a silent `None`: the regime filter
+    /// is the difference between trading a bear market and sitting it out, so a typo must not
+    /// quietly turn it off.
+    fn benchmark_id(&self, panel: &Panel) -> Result<Option<SymbolId>> {
+        let Some(name) = &self.benchmark else {
+            return Ok(None);
+        };
+        panel.id(name).map(Some).with_context(|| {
+            format!(
+                "--benchmark {name:?} is not among the loaded symbols ({}); pass its file too",
+                panel.symbols().join(", ")
+            )
+        })
     }
 
     /// Resolves `--capital` and `--deposit/--every` into one schedule on the panel's calendar.
@@ -637,7 +664,7 @@ impl BacktestArgs {
                 } else {
                     format!("{name}:{}", combo.join(","))
                 };
-                let mut strategy = self.strategy(&run_spec, panel.len())?;
+                let mut strategy = self.strategy(&run_spec, panel)?;
                 let report =
                     Backtest::funded(funding.clone(), exec).run(panel, strategy.as_mut())?;
                 // Deflation needs the per-bar returns' shape, not just their Sharpe: negative skew
@@ -813,12 +840,17 @@ fn build_strategy(
     rebalance: &str,
     deploy: &str,
     tz: &str,
+    benchmark: Option<SymbolId>,
 ) -> Result<Box<dyn Strategy>> {
     let (name, params) = spec.split_once(':').unwrap_or((spec, ""));
     let cadence = Cadence::parse(rebalance, tz)?;
     let policy = DeploymentPolicy::parse(deploy)?;
 
     match name {
+        // Picks its own names and sizes its own orders, so none of the weight-layer policies
+        // apply: `--rebalance`, `--band` and `--deploy` describe a target mix, and this strategy
+        // never forms one. They are ignored rather than silently reinterpreted.
+        "cis" => Ok(Box::new(Cis::new(Cis::parse(params)?, benchmark))),
         "equal-weight" => Ok(Box::new(WeightAdapter::new(
             Deployed::new(EqualWeight, policy),
             rebalancer,
@@ -1007,7 +1039,24 @@ impl Prepared {
             &experiment.portfolio.rebalance,
             &experiment.strategy.deploy,
             &self.tz,
+            self.benchmark_id(experiment)?,
         )
+    }
+
+    /// Resolves `[strategy] benchmark` against the panel this experiment loaded.
+    ///
+    /// Unknown names fail loudly for the same reason `--benchmark` does: a regime filter that
+    /// silently switched itself off would change what the strategy is, not just how it performs.
+    fn benchmark_id(&self, experiment: &Experiment) -> Result<Option<SymbolId>> {
+        let Some(name) = &experiment.strategy.benchmark else {
+            return Ok(None);
+        };
+        self.panel.id(name).map(Some).with_context(|| {
+            format!(
+                "[strategy] benchmark {name:?} is not among [data] symbols ({})",
+                self.panel.symbols().join(", ")
+            )
+        })
     }
 }
 
@@ -1366,6 +1415,7 @@ mod tests {
             "monthly",
             "immediate",
             "America/New_York",
+            None,
         )
     }
 
@@ -1400,8 +1450,10 @@ mod tests {
     fn bad_cadence_and_deployment_specs_are_refused() {
         let rb = Rebalancer::default();
         let tz = "America/New_York";
-        assert!(build_strategy("equal-weight", 3, rb, "fortnightly", "immediate", tz).is_err());
-        assert!(build_strategy("equal-weight", 3, rb, "monthly", "someday", tz).is_err());
+        assert!(
+            build_strategy("equal-weight", 3, rb, "fortnightly", "immediate", tz, None).is_err()
+        );
+        assert!(build_strategy("equal-weight", 3, rb, "monthly", "someday", tz, None).is_err());
     }
 
     fn holdout_args(confirmed: bool) -> BacktestArgs {

@@ -15,6 +15,7 @@
 //! follows — an edge check that costs no assumptions about capital or costs.
 
 pub mod alloc;
+pub mod cis;
 pub mod cli;
 pub mod commission;
 pub mod config;
