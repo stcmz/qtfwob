@@ -66,7 +66,7 @@ impl Period {
     pub fn boundary_key(self, time: u32, zone: &TimeZone) -> Result<(i16, i8)> {
         let date = Timestamp::from_second(i64::from(time))
             .with_context(|| format!("bar timestamp {time} is out of range"))?
-            .to_zoned(zone.clone())
+            .to_zoned_datetime(zone.clone())
             .date();
         Ok(self.key(date))
     }
@@ -126,7 +126,7 @@ impl FundingSchedule {
                     }
                     let date = Timestamp::from_second(i64::from(time))
                         .with_context(|| format!("bar timestamp {time} is out of range"))?
-                        .to_zoned(zone.clone())
+                        .to_zoned_datetime(zone.clone())
                         .date();
                     let key = period.key(date);
                     // The first eligible bar always opens a period, so a schedule starting

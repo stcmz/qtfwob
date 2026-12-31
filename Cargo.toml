@@ -17,8 +17,8 @@ clap = { version = "4.5", features = ["derive"] }
 fwob = "1.14"
 fwob-core = "1.14"
 fwob-v2 = "1.14"
-jiff = "0.2"
-mdfwob-core = "1.16"
+jiff = "1.1"
+mdfwob-core = "2.0"
 rayon = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -327,7 +327,7 @@ fn trade_payoffs(trades: &[Trade]) -> Payoffs {
 fn span_years(equity: &[EquityPoint]) -> Option<f64> {
     let (first, last) = (equity.first()?, equity.last()?);
     let span = f64::from(last.time.checked_sub(first.time)?);
-    (span > 0.0).then(|| span / SECONDS_PER_YEAR)
+    (span > 0.0).then_some(span / SECONDS_PER_YEAR)
 }
 
 fn mean_sd(returns: &[f64]) -> (f64, f64) {
